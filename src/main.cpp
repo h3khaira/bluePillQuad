@@ -26,8 +26,8 @@
 // BENCH_TEST_MODE = 1: props-off bench mode. Motor outputs are hard-capped at
 // BENCH_MAX_OUTPUT_US (and the OLED shows live motor outputs even when armed).
 // Set to 0 only when ready for a real props-on maiden hover (2000 us cap).
-#define BENCH_TEST_MODE 1
-#define BENCH_MAX_OUTPUT_US 1150
+#define BENCH_TEST_MODE 0
+#define BENCH_MAX_OUTPUT_US 1600
 
 #if BENCH_TEST_MODE
 #define MOTOR_MAX_OUTPUT_US BENCH_MAX_OUTPUT_US
