@@ -2,399 +2,1232 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <math.h>
+#include <stdio.h>
 
-#define pinGroupTimer1 PA2
-#define pinGroupTimer2 PA6
-#define pinGroupTimer3 PB6
+// ============================================================================
+// USER CONFIGURATION / TUNING BLOCK
+// ============================================================================
+// CONTROL MODE:
+//   Roll/Pitch = ANGLE mode (RC stick -> target angle in degrees; P on angle
+//                error, D damping on measured gyro rate, small I trim).
+//   Yaw        = RATE mode  (RC stick -> target yaw rate in deg/s; PID on
+//                measured gyro yaw rate).
+//
+// This is intentionally conservative / slightly under-tuned for an F-450,
+// 1000KV motors, 3S LiPo, and 30A ESCs. Tune with PROPS REMOVED first.
+// PID output units are microseconds of motor differential (ESC pulse width).
 
-#define SCREEN_WIDTH 128 // OLED display width, in pixels
-#define SCREEN_HEIGHT 32 // OLED display height, in pixels
+// --- Control loop -----------------------------------------------------------
+#define CONTROL_LOOP_HZ 250
+#define LOOP_PERIOD_US (1000000UL / CONTROL_LOOP_HZ)
 
+// --- Bench-test safety ------------------------------------------------------
+// BENCH_TEST_MODE = 1: props-off bench mode. Motor outputs are hard-capped at
+// BENCH_MAX_OUTPUT_US (and the OLED shows live motor outputs even when armed).
+// Set to 0 only when ready for a real props-on maiden hover (2000 us cap).
+#define BENCH_TEST_MODE 1
+#define BENCH_MAX_OUTPUT_US 1150
 
-volatile int32_t rawReceiverLeftRoller, timer2Channel1Rise;
-volatile int32_t rawReceiverRightRoller, timer2Channel2Rise;
-volatile int32_t rawReceiverYaw, timer2Channel3Rise;
-volatile int32_t rawReceiverThrottle, timer2Channel4Rise;
-volatile int32_t rawReceiverPitch, timer3Channel1Rise;
-volatile int32_t rawReceiverRoll, timer3Channel2Rise;
+#if BENCH_TEST_MODE
+#define MOTOR_MAX_OUTPUT_US BENCH_MAX_OUTPUT_US
+#else
+#define MOTOR_MAX_OUTPUT_US 2000
+#endif
+
+// --- Roll/Pitch Angle PID gains (conservative defaults) ---------------------
+// KP: microseconds of motor differential per degree of angle error.
+// KI: microseconds per (degree * second) of accumulated angle error.
+// KD: microseconds per (degree/second) of measured gyro rate (rate damping).
+#define PID_ROLL_KP 4.0f
+#define PID_ROLL_KI 0.05f
+#define PID_ROLL_KD 0.35f
+#define PID_PITCH_KP 4.0f
+#define PID_PITCH_KI 0.05f
+#define PID_PITCH_KD 0.35f
+
+#define PID_ANGLE_MAX_OUTPUT_US 250.0f
+#define PID_ANGLE_MAX_I_OUTPUT_US 40.0f
+
+// --- Yaw Rate PID gains (conservative defaults) -----------------------------
+// KP: microseconds per deg/s of yaw-rate error.
+// KI: microseconds per accumulated deg/s error (deg/s * s = deg).
+// KD: derivative on yaw-rate error; 0.0 = disabled (recommended initially).
+#define PID_YAW_KP 1.5f
+#define PID_YAW_KI 0.05f
+#define PID_YAW_KD 0.0f
+#define PID_YAW_MAX_OUTPUT_US 100.0f
+#define PID_YAW_MAX_I_OUTPUT_US 30.0f
+
+// --- Receiver calibration / limits ------------------------------------------
+#define RC_DEADBAND_US 20
+#define RC_MIN_US 1000
+#define RC_MID_US 1500
+#define RC_MAX_US 2000
+#define RC_VALID_MIN_US 800
+#define RC_VALID_MAX_US 2200
+#define RC_FAILSAFE_TIMEOUT_MS 100UL
+
+// Raw pulse endpoints measured from the original working receiver setup.
+// Captured pulses are remapped from this range onto the standard 1000-2000 us
+// range used everywhere else (arming, stick scaling, motor output).
+#define RC_RAW_MIN_US 1169
+#define RC_RAW_MAX_US 1833
+
+#define ANGLE_MAX_DEG 45.0f       // max roll/pitch target angle at full stick
+#define YAW_MAX_RATE_DPS 120.0f   // max yaw rate at full yaw stick
+
+// --- Arming / disarming safety state machine --------------------------------
+// Arm:   throttle low + sticks centered + yaw full right, held for 1.5 s.
+// Disarm: throttle low + yaw full left, held for 1.0 s (or any fault/RC loss).
+#define ARM_THROTTLE_MAX_US 1050
+#define ARM_YAW_RIGHT_MIN_US 1850
+#define DISARM_YAW_LEFT_MAX_US 1150
+#define ARM_STICK_CENTER_TOL_US 120
+#define ARM_HOLD_MS 1500UL
+#define DISARM_HOLD_MS 1000UL
+#define THROTTLE_ACTIVE_MIN_US 1050 // below this, motors idle at 1000 us
+
+// --- IMU / sensor fusion ----------------------------------------------------
+#define MPU6050_ADDR 0x68
+#define GYRO_LSB_PER_DPS 65.5f       // +/-500 dps (GYRO_CONFIG = 0x08)
+#define ACCEL_LSB_PER_G 4096.0f      // +/-8 g   (ACCEL_CONFIG = 0x10)
+#define COMP_FILTER_ALPHA 0.98f      // 98% gyro, 2% accel per 250 Hz sample
+#define GYRO_CAL_SAMPLES 300
+#define GYRO_CAL_MAX_BIAS_LSB 1000.0f
+#define IMU_FAIL_LIMIT 5             // consecutive read failures before fault
+
+// Axis sign configuration. Verify with props off if the airframe/IMU is
+// mounted differently; keep roll/pitch/yaw consistent with the mixer below.
+#define GYRO_PITCH_SIGN (+1.0f)
+#define GYRO_ROLL_SIGN (+1.0f)
+#define GYRO_YAW_SIGN (-1.0f)        // raw +Z is CCW/left; -1 makes yaw-right +
+
+// Mixer sign configuration. Flip MIX_YAW_SIGN if yaw turns opposite to command.
+#define MIX_ROLL_SIGN (+1.0f)
+#define MIX_PITCH_SIGN (+1.0f)
+#define MIX_YAW_SIGN (+1.0f)
+
+// --- Battery monitoring (PA4, existing wiring unchanged) --------------------
+// Schematic divider: R3 = 10k (battery+ to PA4), R4 = 1k (PA4 to GND), so
+// Vbattery = Vadc * (10k + 1k) / 1k = Vadc * 11.
+#define BATTERY_ADC_PIN 4            // A4 -> PA4
+#define BATTERY_DIVIDER_RATIO 11.0f
+#define BATTERY_ADC_VREF_V 3.3f
+#define BATTERY_ADC_MAX_COUNTS 4095.0f // 12-bit ADC (analogReadResolution(12))
+#define BATTERY_ADC_SCALE \
+  ((BATTERY_DIVIDER_RATIO * BATTERY_ADC_VREF_V) / BATTERY_ADC_MAX_COUNTS)
+#define BATTERY_FILTER_ALPHA 0.92f
+#define BATTERY_LOW_V 10.5f       // ~3.5 V/cell warning
+#define BATTERY_CRITICAL_V 9.9f   // ~3.3 V/cell warning
+
+// --- OLED status screen (non-blocking chunked updates) ----------------------
+#define OLED_I2C_ADDR 0x3C
+#define OLED_REFRESH_INTERVAL_MS 500UL // 2 Hz redraw; chunks spread over loops
+#define OLED_CHUNK_BYTES 16
+// ============================================================================
+
+// ============================================================================
+// PIN / PERIPHERAL DEFINITIONS - DO NOT REASSIGN OR REMAP
+// ============================================================================
+#define pinGroupTimer1 PA2  // TIM2 instance (PA0-PA3 receiver inputs)
+#define pinGroupTimer2 PA6  // TIM3 instance (PA6/PA7 receiver inputs)
+#define pinGroupTimer3 PB6  // TIM4 channel 1 (motor 1 on PB6)
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 32
+
+#define OLED_BUFFER_SIZE ((SCREEN_WIDTH * SCREEN_HEIGHT) / 8)
+#define OLED_TOTAL_CHUNKS (OLED_BUFFER_SIZE / OLED_CHUNK_BYTES)
+#define OLED_CHUNKS_PER_PAGE (SCREEN_WIDTH / OLED_CHUNK_BYTES)
+
+// Receiver input pin mapping (matches the hardware/schematic wiring):
+//   PA0 = TIM2_CH1 = roll
+//   PA1 = TIM2_CH2 = pitch
+//   PA2 = TIM2_CH3 = unused
+//   PA3 = TIM2_CH4 = throttle
+//   PA6 = TIM3_CH1 = yaw
+//   PA7 = TIM3_CH2 = unused
+// Existing motor mapping (unchanged):
+//   PB6 = TIM4_CH1 = M1 = front-left
+//   PB7 = TIM4_CH2 = M2 = front-right
+//   PB8 = TIM4_CH3 = M3 = rear-left
+//   PB9 = TIM4_CH4 = M4 = rear-right
+// (Standard X mapping assumed; verify with props off.)
+
+// ============================================================================
+// GLOBALS
+// ============================================================================
+volatile int32_t rawReceiverA0, timer2Channel1Rise;
+volatile int32_t rawReceiverA1, timer2Channel2Rise;
+volatile int32_t rawReceiverA2, timer2Channel3Rise;
+volatile int32_t rawReceiverA3, timer2Channel4Rise;
+volatile int32_t rawReceiverA6, timer3Channel1Rise;
+volatile int32_t rawReceiverA7, timer3Channel2Rise;
+volatile uint32_t rcEdgeCount[6];
+
 int throttle, receiverRoll, receiverPitch, receiverYaw;
-int receiverAuthority = 45; // governs how impactful the piutch and roll inputs on the receiver are, number represents max angle of tilt
-
-float rollPGain = 1.3;
-float rollDGain = 0.04;
-// float rollIGain = 18.0;
-float rollIGain = 0.01;
-
-float pitchPGain = rollPGain;
-float pitchDGain = rollDGain;
-float pitchIGain = rollIGain;
-
-float errorRoll, errorPitch, lastErrorRoll, lastErrorPitch, pitchInput, rollInput, integralInputPitch, integralInputRoll, pitchSum, rollSum;
+float receiverAuthority = ANGLE_MAX_DEG;
 
 HardwareTimer *timer2;
 HardwareTimer *timer3;
 HardwareTimer *timer4;
 
-// using int16 as mpu6050 returns a 16 bit two's complement value. using int16 will auto resolve it into a 16 bit number instead of 32 bit if you use int
-int16_t rawGyroRoll, rawGyroPitch, rawGyroYaw;       // gyroscope measurement, resolution based on value of 1B register
-float pitchCal = 123, rollCal = -25, yawCal = -15; // for calibration ofgyro measurements
-int16_t gyroAddress = 0x68;                          // MPU-6050 I2C address
+// Raw MPU-6050 values (16-bit signed, register order X/Y/Z).
+int16_t rawXAcc, rawYAcc, rawZAcc;
+int16_t rawGyroPitch, rawGyroRoll, rawGyroYaw;
 int16_t rawTemp;
-float temperature;
-int16_t rawXAcc, rawYAcc, rawZAcc; // Raw gyro acceleration values 4096 least significant bits per 9.81 m/s^2
-float accRoll, accPitch;           // to store actual acceleration numbers
-float roll, pitch, yaw;
+float gyroBiasPitch = 0.0f, gyroBiasRoll = 0.0f, gyroBiasYaw = 0.0f;
 
+// Fused attitude (degrees), gyro rates (deg/s), positive yaw = right.
+float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
+float gyroPitchRate = 0.0f, gyroRollRate = 0.0f, yawRate = 0.0f;
+float accRoll = 0.0f, accPitch = 0.0f;
+bool attitudeInitialized = false;
+bool imuHealthy = false;
+uint8_t imuFailCount = 0;
 
-//BATTERY VOLTAGE MEASUREMENT SETUP
-float batteryVoltage;
+// Receiver snapshot in microseconds.
+int rcPulseUs[6] = {0, 0, 0, 0, 0, 0};
+uint32_t rcSeenCounts[6] = {0, 0, 0, 0, 0, 0};
+uint32_t rcLastValidMs[6] = {0, 0, 0, 0, 0, 0};
+bool rcSignalValid = false;
 
-float mpuFilterWeight = 0.96;
-uint32_t loopTimer;
+// PID state.
+struct PidState {
+  float integral;
+  float lastError;
+};
+PidState rollPid = {0.0f, 0.0f};
+PidState pitchPid = {0.0f, 0.0f};
+PidState yawPid = {0.0f, 0.0f};
 
-uint16_t c[6];
+// Motor outputs (microseconds) for status / bench display.
+int motorOutput[4] = {1000, 1000, 1000, 1000};
 
-TwoWire Wire1(PB11, PB10); // setting pb11 and pb10 and I2C data and clock signals
+// Flight state.
+bool armed = false;
+bool armGestureActive = false;
+bool disarmGestureActive = false;
+uint32_t armGestureStartMs = 0;
+uint32_t disarmGestureStartMs = 0;
+bool failsafeLatched = false;
+
+// Loop / battery / status.
+uint32_t lastLoopStartUs = 0;
+float loopHz = CONTROL_LOOP_HZ;
+bool loopOverrun = false;
+float batteryVoltage = 0.0f;
+bool batteryLow = false;
+bool batteryCritical = false;
+
+// OLED state.
+bool oledPresent = false;
+bool oledFrameActive = false;
+uint8_t oledChunkIndex = 0;
+uint32_t oledLastFrameMs = 0;
+
+TwoWire Wire1(PB11, PB10); // existing I2C pins: unchanged
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire1);
 
-void handlerLeftRoller(void) // left roller on transmitter
+// Physical receiver input pins (order matches rcEdgeCount[]).
+enum {
+  RC_PIN_A0 = 0,
+  RC_PIN_A1 = 1,
+  RC_PIN_A2 = 2,
+  RC_PIN_A3 = 3,
+  RC_PIN_A6 = 4,
+  RC_PIN_A7 = 5
+};
+
+// Logical receiver channels used by the flight controller.
+enum {
+  RC_CH_ROLL = 0,
+  RC_CH_PITCH = 1,
+  RC_CH_YAW = 2,
+  RC_CH_THROTTLE = 3,
+  RC_CH_AUX1 = 4,
+  RC_CH_AUX2 = 5
+};
+
+// Maps each physical input pin to the logical channel it carries.
+static const uint8_t RC_PIN_TO_CHANNEL[6] = {
+    RC_CH_ROLL,     // PA0 / TIM2_CH1 = roll
+    RC_CH_PITCH,    // PA1 / TIM2_CH2 = pitch
+    RC_CH_AUX1,     // PA2 / TIM2_CH3 = unused
+    RC_CH_THROTTLE, // PA3 / TIM2_CH4 = throttle
+    RC_CH_YAW,      // PA6 / TIM3_CH1 = yaw
+    RC_CH_AUX2      // PA7 / TIM3_CH2 = unused
+};
+
+// ============================================================================
+// RECEIVER INPUT CAPTURE ISRs (same pins / timer channels)
+// ============================================================================
+static inline int32_t capturePulseWidth(uint32_t nowCap, int32_t riseStored)
 {
-  if (0b1 & GPIOA->IDR >> 0) // check if the A0 pin is high
+  uint32_t rise = (uint32_t)riseStored & 0xFFFFu;
+  uint32_t now = nowCap & 0xFFFFu;
+  if (now >= rise)
+    return (int32_t)(now - rise);
+  return (int32_t)(0x10000u + now - rise);
+}
+
+void handlerReceiverA0(void)
+{
+  if (GPIOA->IDR & (1UL << 0))
   {
     timer2Channel1Rise = TIM2->CCR1;
     TIM2->CCER |= TIM_CCER_CC1P;
   }
   else
   {
-    rawReceiverLeftRoller = TIM2->CCR1 - timer2Channel1Rise;
-    if (rawReceiverLeftRoller < 0)
-      rawReceiverLeftRoller += 0xFFFF;
+    rawReceiverA0 = capturePulseWidth(TIM2->CCR1, timer2Channel1Rise);
+    rcEdgeCount[RC_PIN_A0]++;
     TIM2->CCER &= ~TIM_CCER_CC1P;
   }
 }
-void handlerRightRoller(void) // right roller on transmitter
+
+void handlerReceiverA1(void)
 {
-  if (0b1 & GPIOA->IDR >> 1) // check if the A1 pin is high
+  if (GPIOA->IDR & (1UL << 1))
   {
     timer2Channel2Rise = TIM2->CCR2;
     TIM2->CCER |= TIM_CCER_CC2P;
   }
   else
   {
-    rawReceiverRightRoller = TIM2->CCR2 - timer2Channel2Rise;
-    if (rawReceiverRightRoller < 0)
-      rawReceiverRightRoller += 0xFFFF;
+    rawReceiverA1 = capturePulseWidth(TIM2->CCR2, timer2Channel2Rise);
+    rcEdgeCount[RC_PIN_A1]++;
     TIM2->CCER &= ~TIM_CCER_CC2P;
   }
 }
-void handlerYawReceiver(void) // yaw control
+
+void handlerReceiverA2(void)
 {
-  if (0b1 & GPIOA->IDR >> 2)
-  { // If the input coming in from the IDR registers in high
+  if (GPIOA->IDR & (1UL << 2))
+  {
     timer2Channel3Rise = TIM2->CCR3;
     TIM2->CCER |= TIM_CCER_CC3P;
   }
   else
   {
-    rawReceiverYaw = TIM2->CCR3 - timer2Channel3Rise;
-    if (rawReceiverYaw < 0)
-      rawReceiverYaw += 0xFFFF;
+    rawReceiverA2 = capturePulseWidth(TIM2->CCR3, timer2Channel3Rise);
+    rcEdgeCount[RC_PIN_A2]++;
     TIM2->CCER &= ~TIM_CCER_CC3P;
   }
 }
 
-void handlerThrottleReceiver(void) // throttle
+void handlerReceiverA3(void)
 {
-  if (0b1 & GPIOA->IDR >> 3)
-  { // If the input coming in from the IDR registers in high
+  if (GPIOA->IDR & (1UL << 3))
+  {
     timer2Channel4Rise = TIM2->CCR4;
     TIM2->CCER |= TIM_CCER_CC4P;
   }
   else
   {
-    rawReceiverThrottle = TIM2->CCR4 - timer2Channel4Rise;
-    if (rawReceiverThrottle < 0)
-      rawReceiverThrottle += 0xFFFF;
+    rawReceiverA3 = capturePulseWidth(TIM2->CCR4, timer2Channel4Rise);
+    rcEdgeCount[RC_PIN_A3]++;
     TIM2->CCER &= ~TIM_CCER_CC4P;
   }
 }
 
-void handlerPitcReceiver(void) // pitch control
+void handlerReceiverA6(void)
 {
-  if (0b1 & GPIOA->IDR >> 6)
-  { // If the input coming in from the IDR registers in high
+  if (GPIOA->IDR & (1UL << 6))
+  {
     timer3Channel1Rise = TIM3->CCR1;
     TIM3->CCER |= TIM_CCER_CC1P;
   }
   else
   {
-    rawReceiverPitch = TIM3->CCR1 - timer3Channel1Rise;
-    if (rawReceiverPitch < 0)
-      rawReceiverPitch += 0xFFFF;
+    rawReceiverA6 = capturePulseWidth(TIM3->CCR1, timer3Channel1Rise);
+    rcEdgeCount[RC_PIN_A6]++;
     TIM3->CCER &= ~TIM_CCER_CC1P;
   }
 }
 
-void handlerRollReceiver(void) // roll control
+void handlerReceiverA7(void)
 {
-  if (0b1 & GPIOA->IDR >> 7)
-  { // If the input coming in from the IDR registers in high
+  if (GPIOA->IDR & (1UL << 7))
+  {
     timer3Channel2Rise = TIM3->CCR2;
     TIM3->CCER |= TIM_CCER_CC2P;
   }
   else
   {
-    rawReceiverRoll = TIM3->CCR2 - timer3Channel2Rise;
-    if (rawReceiverRoll < 0)
-      rawReceiverRoll += 0xFFFF;
+    rawReceiverA7 = capturePulseWidth(TIM3->CCR2, timer3Channel2Rise);
+    rcEdgeCount[RC_PIN_A7]++;
     TIM3->CCER &= ~TIM_CCER_CC2P;
   }
 }
 
 void setupTimers()
 {
-  // setting up timer 2 to serve first four channels on receiver
+  // Timer 2: receiver inputs PA0-PA3, 1 MHz capture clock (original setup).
   TIM_TypeDef *instanceTimer2 = (TIM_TypeDef *)pinmap_peripheral(digitalPinToPinName(pinGroupTimer1), PinMap_PWM);
   timer2 = new HardwareTimer(instanceTimer2);
-  timer2->attachInterrupt((uint32_t)1, handlerLeftRoller);       // attach interrupt to timer 2 channel 1
-  timer2->attachInterrupt((uint32_t)2, handlerRightRoller);      // attach interrupt to timer 2 channel 2
-  timer2->attachInterrupt((uint32_t)3, handlerYawReceiver);      // attach interrupt to timer 2 channel 3
-  timer2->attachInterrupt((uint32_t)4, handlerThrottleReceiver); // attach interrupt to timer 2 channel 4
-  TIM2->CR1 = TIM_CR1_CEN;                                       // this enables the counter clock
+  timer2->attachInterrupt((uint32_t)1, handlerReceiverA0);
+  timer2->attachInterrupt((uint32_t)2, handlerReceiverA1);
+  timer2->attachInterrupt((uint32_t)3, handlerReceiverA2);
+  timer2->attachInterrupt((uint32_t)4, handlerReceiverA3);
+  TIM2->CR1 = TIM_CR1_CEN;
   TIM2->CR2 = 0;
-  TIM2->SMCR = 0;                                                                 // this ensures the internal clock is used by the timer
-  TIM2->DIER = TIM_DIER_CC1IE | TIM_DIER_CC2IE | TIM_DIER_CC3IE | TIM_DIER_CC4IE; // capture/compare 1,2,3,4 interrupt enable
+  TIM2->SMCR = 0;
+  TIM2->DIER = TIM_DIER_CC1IE | TIM_DIER_CC2IE | TIM_DIER_CC3IE | TIM_DIER_CC4IE;
   TIM2->EGR = 0;
-  TIM2->CCMR1 = 0b100000001;                                                  // set CC1S and CC2S bits to 01
-  TIM2->CCMR2 = 0b100000001;                                                  // set CC3S and CC4S bits to 01
-  TIM2->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC3E | TIM_CCER_CC4E; // configure the capture compare cannels to input and detect rising edges
-  TIM2->PSC = 71;                                                             // set prescaler value to 72 so timer updates at 1 Mhz
-  TIM2->ARR = 0xFFFF;                                                         // set value of the autoload register to 65535, this is the highest value the counter can count to
+  TIM2->CCMR1 = 0b100000001; // CC1S/CC2S = 01 (input capture)
+  TIM2->CCMR2 = 0b100000001; // CC3S/CC4S = 01 (input capture)
+  TIM2->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC3E | TIM_CCER_CC4E;
+  TIM2->PSC = 71;       // 72 MHz / 72 = 1 MHz (1 us per tick)
+  TIM2->ARR = 0xFFFF;
   TIM2->DCR = 0;
 
-  // setting up timer 3 to serve the last two channels on receiver
+  // Timer 3: receiver inputs PA6/PA7, 1 MHz capture clock (original setup).
   TIM_TypeDef *instanceTimer3 = (TIM_TypeDef *)pinmap_peripheral(digitalPinToPinName(pinGroupTimer2), PinMap_PWM);
   timer3 = new HardwareTimer(instanceTimer3);
-  timer3->attachInterrupt((uint32_t)1, handlerPitcReceiver); // attach interrupt to timer 3 channel 1
-  timer3->attachInterrupt((uint32_t)2, handlerRollReceiver); // attach interrupt to timer 3 channel 2
-  TIM3->CR1 = TIM_CR1_CEN;                                   // this enables the counter clock
+  timer3->attachInterrupt((uint32_t)1, handlerReceiverA6);
+  timer3->attachInterrupt((uint32_t)2, handlerReceiverA7);
+  TIM3->CR1 = TIM_CR1_CEN;
   TIM3->CR2 = 0;
-  TIM3->SMCR = 0;                               // this ensures the internal clock is used by the timer
-  TIM3->DIER = TIM_DIER_CC1IE | TIM_DIER_CC2IE; // capture/compare 1,2 interrupt enable
+  TIM3->SMCR = 0;
+  TIM3->DIER = TIM_DIER_CC1IE | TIM_DIER_CC2IE;
   TIM3->EGR = 0;
-  TIM3->CCMR1 = 0b100000001; // set CC1S and CC2S bits to 01 to enable channels 1 and 2
+  TIM3->CCMR1 = 0b100000001; // CC1S/CC2S = 01 (input capture)
   TIM3->CCMR2 = 0;
-  TIM3->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E; // configure the capture compare cannels to input and detect rising edges
-  TIM3->PSC = 71;                             // set prescaler value to 72 so timer updates at 1 Mhz
-  TIM3->ARR = 0xFFFF;                         // set value of the autoload register to 65535, this is the highest value the counter can count to
+  TIM3->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E;
+  TIM3->PSC = 71;       // 1 MHz
+  TIM3->ARR = 0xFFFF;
   TIM3->DCR = 0;
 
-  // setting up timer 4 to serve as the PWM output for the drone motors
+  // Timer 4: motor PWM outputs PB6-PB9, 200 Hz, 1 us resolution.
   TIM_TypeDef *instanceTimer4 = (TIM_TypeDef *)pinmap_peripheral(digitalPinToPinName(pinGroupTimer3), PinMap_PWM);
   timer4 = new HardwareTimer(instanceTimer4);
-  timer4->setMode(1, TIMER_OUTPUT_COMPARE_PWM1, PB6); // pin high when counter < channel compare, low otherwise
+  timer4->setMode(1, TIMER_OUTPUT_COMPARE_PWM1, PB6);
   timer4->setMode(2, TIMER_OUTPUT_COMPARE_PWM1, PB7);
   timer4->setMode(3, TIMER_OUTPUT_COMPARE_PWM1, PB8);
   timer4->setMode(4, TIMER_OUTPUT_COMPARE_PWM1, PB9);
-  TIM4->CR1 = TIM_CR1_CEN; // this enables the counter clock
+  TIM4->CR1 = TIM_CR1_CEN;
   TIM4->CR2 = 0;
-  TIM4->SMCR = 0; // this ensures the internal clock is used by the timer
-  TIM4->DIER = 0; // since we will be using this as PWM, we dont need to enable interrupts on these pins
+  TIM4->SMCR = 0;
+  TIM4->DIER = 0;
   TIM4->EGR = 0;
-  TIM4->CCMR1 = 0b0110100001101000;                                           // setting OC2M and OC1M bits to 110, also setting OC2PE and OC1PE bits to 1
-  TIM4->CCMR2 = 0b0110100001101000;                                           // setting OC2M and OC1M bits to 110, also setting OC2PE and OC1PE bits to 1
-  TIM4->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC3E | TIM_CCER_CC4E; // configure the capture compare cannels to output rising edges
-  TIM4->PSC = 71;                                                             // set prescaler value to 72 so timer updates at 1 Mhz
-  TIM4->ARR = 5000;                                                           // set value of the autoload register to 65535, this is the highest value the counter can count to
+  TIM4->CCMR1 = 0b0110100001101000; // PWM1 mode + preload enable
+  TIM4->CCMR2 = 0b0110100001101000;
+  TIM4->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC3E | TIM_CCER_CC4E;
+  TIM4->PSC = 71;       // 1 MHz
+  TIM4->ARR = 5000;     // 200 Hz PWM frame
   TIM4->DCR = 0;
-  TIM4->CCR1 = 1000; // register value here determines the pulse length, a 1000 microsecond length here initializes the motors
+  TIM4->CCR1 = 1000;
   TIM4->CCR2 = 1000;
   TIM4->CCR3 = 1000;
   TIM4->CCR4 = 1000;
 }
 
-void startGyro()
+// ============================================================================
+// MPU-6050 I2C HELPERS
+// ============================================================================
+bool mpuWriteReg(uint8_t reg, uint8_t value)
 {
-  Wire1.beginTransmission(gyroAddress);
-  Wire1.write(0x6B); // power management register
-  Wire1.write(0x00); // setting this bit wakes up the MPU-6050 module
-  Wire1.endTransmission();
-
-  Wire1.beginTransmission(gyroAddress);
-  Wire1.write(0x1B); // Access the GYRO_CONFIG register
-  Wire1.write(0x08); // Write the FS_SEL bits to change gyro resolution to 500 degrees per second, 1 DEG/SEC  = 65.5 OUTPUT FROM GYRO LSB (check page 31 of manual)
-  Wire1.endTransmission();
-
-  Wire1.beginTransmission(gyroAddress);
-  Wire1.write(0x1C); // Access accelerometer config register
-  Wire1.write(0x10); // Set the AFSL bit +-8g = 4096 LSB/g
-  Wire1.endTransmission();
-
-  Wire1.beginTransmission(gyroAddress);
-  Wire1.write(0x1A); // Access CONFIG register
-  Wire1.write(0x03); // Digial Low Pass Filter for gyro/accelorometer set to 43 Hz
-  Wire1.endTransmission();
+  Wire1.beginTransmission(MPU6050_ADDR);
+  Wire1.write(reg);
+  Wire1.write(value);
+  return Wire1.endTransmission() == 0;
 }
 
-void eulerAngles()
+bool mpuReadReg(uint8_t reg, uint8_t &value)
 {
-  accPitch = 57.2958 * atan2(rawYAcc, rawZAcc);
-  accRoll = -57.2958 * atan2(rawXAcc, sqrt(pow(rawYAcc, 2) + pow(rawZAcc, 2)));
+  Wire1.beginTransmission(MPU6050_ADDR);
+  Wire1.write(reg);
+  if (Wire1.endTransmission() != 0)
+    return false;
+  if (Wire1.requestFrom((uint8_t)MPU6050_ADDR, (uint8_t)1) != 1)
+    return false;
+  if (Wire1.available() < 1)
+    return false;
+  value = (uint8_t)Wire1.read();
+  return true;
 }
 
-void readOrientation()
+bool readMpuRaw(uint8_t *buf)
 {
-  Wire1.beginTransmission(gyroAddress);
-  Wire1.write(0x3B); // first register of accelerometer
-  Wire1.endTransmission();
-  Wire1.requestFrom(gyroAddress, 14); // read 14 bytes of information starting from 0x3B register
-  while (Wire1.available() < 14)
-    ;                                         // waiting for information to be delivered
-  rawXAcc = Wire1.read() << 8 | Wire1.read(); // shift high byte left and add to low byte
-  rawYAcc = Wire1.read() << 8 | Wire1.read();
-  rawZAcc = Wire1.read() << 8 | Wire1.read();
-  rawTemp = Wire1.read() << 8 | Wire1.read();
-  //temperature = rawTemp/340.0 + 36.53; //uncomment this to read temperature
-  rawGyroPitch = Wire1.read() << 8 | Wire1.read();
-  rawGyroRoll = Wire1.read() << 8 | Wire1.read();
-  rawGyroYaw = Wire1.read() << 8 | Wire1.read();
+  Wire1.beginTransmission(MPU6050_ADDR);
+  Wire1.write((uint8_t)0x3B);
+  if (Wire1.endTransmission() != 0)
+    return false;
+  if (Wire1.requestFrom((uint8_t)MPU6050_ADDR, (uint8_t)14) != 14)
+    return false;
+  if (Wire1.available() < 14)
+    return false;
+  for (uint8_t i = 0; i < 14; i++)
+    buf[i] = (uint8_t)Wire1.read();
+  return true;
+}
 
-  // calibrating raw gyro values based on offsets measured in setup
-  rawGyroPitch -= pitchCal;
-  rawGyroRoll -= rollCal;
-  rawGyroYaw -= yawCal;
+static inline int16_t combineBytes(uint8_t hi, uint8_t lo)
+{
+  return (int16_t)(((uint16_t)hi << 8) | (uint16_t)lo);
+}
 
-  eulerAngles();
+bool startGyro()
+{
+  // Reset device, then wake using PLL with X gyro as clock reference.
+  if (!mpuWriteReg(0x6B, 0x80))
+    return false;
+  delay(100);
+  if (!mpuWriteReg(0x6B, 0x01))
+    return false;
 
-  // 0.000061 = 1/250/65.5
-  // positive pitch = nose up, positive roll = clockwise facing forward
-  roll += rawGyroRoll * 0.0000611; // integrating gyroscope velocity measurements by using sampling rate of 250 Hz
-  pitch += rawGyroPitch * 0.0000611;
+  uint8_t who = 0;
+  if (!mpuReadReg(0x75, who) || who != 0x68)
+    return false;
 
-  roll = (mpuFilterWeight * roll + (1 - mpuFilterWeight) * accRoll) * -1; // combining accelerometer and gyroscope measurements
-  pitch = mpuFilterWeight * pitch + (1 - mpuFilterWeight) * accPitch;     // combining accelerometer and gyroscope measurements
+  if (!mpuWriteReg(0x19, 0x03)) // SMPLRT_DIV = 3 -> 1 kHz / (1+3) = 250 Hz
+    return false;
+  if (!mpuWriteReg(0x1A, 0x03)) // DLPF ~44 Hz accel / ~42 Hz gyro
+    return false;
+  if (!mpuWriteReg(0x1B, 0x08)) // Gyro +/-500 deg/s (65.5 LSB/deg/s)
+    return false;
+  if (!mpuWriteReg(0x1C, 0x10)) // Accel +/-8 g (4096 LSB/g)
+    return false;
+  delay(50);
+  return true;
+}
+
+bool calibrateGyro()
+{
+  float sumPitch = 0.0f;
+  float sumRoll = 0.0f;
+  float sumYaw = 0.0f;
+  uint8_t buf[14];
+
+  for (uint16_t i = 0; i < GYRO_CAL_SAMPLES; i++)
+  {
+    if (!readMpuRaw(buf))
+      return false;
+    sumPitch += combineBytes(buf[8], buf[9]);   // GYRO_XOUT -> pitch
+    sumRoll += combineBytes(buf[10], buf[11]);  // GYRO_YOUT -> roll
+    sumYaw += combineBytes(buf[12], buf[13]);   // GYRO_ZOUT -> yaw
+    delay(2);
+  }
+
+  float biasPitch = sumPitch / (float)GYRO_CAL_SAMPLES;
+  float biasRoll = sumRoll / (float)GYRO_CAL_SAMPLES;
+  float biasYaw = sumYaw / (float)GYRO_CAL_SAMPLES;
+
+  if (fabsf(biasPitch) > GYRO_CAL_MAX_BIAS_LSB ||
+      fabsf(biasRoll) > GYRO_CAL_MAX_BIAS_LSB ||
+      fabsf(biasYaw) > GYRO_CAL_MAX_BIAS_LSB)
+    return false;
+
+  gyroBiasPitch = biasPitch;
+  gyroBiasRoll = biasRoll;
+  gyroBiasYaw = biasYaw;
+  return true;
+}
+
+static inline float wrapDegrees(float angle)
+{
+  while (angle > 180.0f)
+    angle -= 360.0f;
+  while (angle < -180.0f)
+    angle += 360.0f;
+  return angle;
+}
+
+bool readOrientation(float dt)
+{
+  uint8_t buf[14];
+  if (!readMpuRaw(buf))
+    return false;
+
+  rawXAcc = combineBytes(buf[0], buf[1]);
+  rawYAcc = combineBytes(buf[2], buf[3]);
+  rawZAcc = combineBytes(buf[4], buf[5]);
+  rawTemp = combineBytes(buf[6], buf[7]);
+  rawGyroPitch = combineBytes(buf[8], buf[9]);   // GYRO_XOUT
+  rawGyroRoll = combineBytes(buf[10], buf[11]);  // GYRO_YOUT
+  rawGyroYaw = combineBytes(buf[12], buf[13]);   // GYRO_ZOUT
+
+  float gx = ((float)rawGyroPitch - gyroBiasPitch) / GYRO_LSB_PER_DPS;
+  float gy = ((float)rawGyroRoll - gyroBiasRoll) / GYRO_LSB_PER_DPS;
+  float gz = ((float)rawGyroYaw - gyroBiasYaw) / GYRO_LSB_PER_DPS;
+
+  gyroPitchRate = GYRO_PITCH_SIGN * gx;
+  gyroRollRate = GYRO_ROLL_SIGN * gy;
+  yawRate = GYRO_YAW_SIGN * gz;
+
+  float ax = (float)rawXAcc;
+  float ay = (float)rawYAcc;
+  float az = (float)rawZAcc;
+  float accNorm = sqrtf(ax * ax + ay * ay + az * az);
+
+  accPitch = atan2f(ay, sqrtf(ax * ax + az * az)) * 57.29578f;
+  accRoll = -atan2f(ax, sqrtf(ay * ay + az * az)) * 57.29578f;
+
+  if (!attitudeInitialized)
+  {
+    roll = accRoll;
+    pitch = accPitch;
+    attitudeInitialized = true;
+  }
+  else
+  {
+    // Integrate gyro with actual loop dt, then blend accel correction.
+    roll += gyroRollRate * dt;
+    pitch += gyroPitchRate * dt;
+    roll = wrapDegrees(roll);
+    pitch = wrapDegrees(pitch);
+
+    // Only trust accelerometer if magnitude is plausible (~0.37 g to 2.9 g).
+    if (accNorm > 1500.0f && accNorm < 12000.0f)
+    {
+      roll = COMP_FILTER_ALPHA * roll + (1.0f - COMP_FILTER_ALPHA) * accRoll;
+      pitch = COMP_FILTER_ALPHA * pitch + (1.0f - COMP_FILTER_ALPHA) * accPitch;
+    }
+  }
+  return true;
+}
+
+// ============================================================================
+// RECEIVER PROCESSING
+// ============================================================================
+static inline int normalizeReceiverPulse(int pulse)
+{
+  if (pulse <= RC_RAW_MIN_US)
+    return RC_MIN_US;
+  if (pulse >= RC_RAW_MAX_US)
+    return RC_MAX_US;
+  const int32_t rawSpan = RC_RAW_MAX_US - RC_RAW_MIN_US;
+  const int32_t outSpan = RC_MAX_US - RC_MIN_US;
+  return RC_MIN_US +
+         (int)(((int32_t)(pulse - RC_RAW_MIN_US) * outSpan + rawSpan / 2) / rawSpan);
+}
+
+void updateReceiver(uint32_t nowMs)
+{
+  int32_t snap[6];
+  uint32_t counts[6];
+
+  snap[RC_PIN_A0] = rawReceiverA0;
+  snap[RC_PIN_A1] = rawReceiverA1;
+  snap[RC_PIN_A2] = rawReceiverA2;
+  snap[RC_PIN_A3] = rawReceiverA3;
+  snap[RC_PIN_A6] = rawReceiverA6;
+  snap[RC_PIN_A7] = rawReceiverA7;
+
+  for (uint8_t i = 0; i < 6; i++)
+    counts[i] = rcEdgeCount[i];
+
+  for (uint8_t i = 0; i < 6; i++)
+  {
+    if (counts[i] != rcSeenCounts[i])
+    {
+      rcSeenCounts[i] = counts[i];
+      int32_t pulse = snap[i];
+      if (pulse >= RC_VALID_MIN_US && pulse <= RC_VALID_MAX_US)
+      {
+        uint8_t ch = RC_PIN_TO_CHANNEL[i];
+        rcPulseUs[ch] = normalizeReceiverPulse((int)pulse);
+        rcLastValidMs[ch] = nowMs;
+      }
+    }
+  }
+
+  bool valid = true;
+  const uint8_t flightChannels[] = {RC_CH_YAW, RC_CH_THROTTLE, RC_CH_PITCH, RC_CH_ROLL};
+  for (uint8_t i = 0; i < 4; i++)
+  {
+    uint8_t ch = flightChannels[i];
+    if (rcLastValidMs[ch] == 0 ||
+        (uint32_t)(nowMs - rcLastValidMs[ch]) > RC_FAILSAFE_TIMEOUT_MS)
+    {
+      valid = false;
+    }
+  }
+  rcSignalValid = valid;
+}
+
+static inline float clampFloat(float v, float lo, float hi)
+{
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+float stickToBipolar(int pulseUs, float maxOutput)
+{
+  float delta = (float)pulseUs - (float)RC_MID_US;
+  if (fabsf(delta) <= (float)RC_DEADBAND_US)
+    return 0.0f;
+  float sign = (delta > 0.0f) ? 1.0f : -1.0f;
+  float magnitude = fabsf(delta) - (float)RC_DEADBAND_US;
+  float halfRange = (float)(RC_MAX_US - RC_MID_US - RC_DEADBAND_US);
+  float normalized = clampFloat(magnitude / halfRange, 0.0f, 1.0f);
+  return sign * normalized * maxOutput;
 }
 
 void scaleReceiver()
 {
-  throttle = (float(rawReceiverThrottle) - 1169) / 664 * 1000 + 1000; // normalize throttle between 1000 and 2000 microsecond pulse length
-  receiverPitch = (float(rawReceiverPitch) - 1489) / 652 * (2 * receiverAuthority);
-  receiverRoll = (float(rawReceiverRoll) - 1491) / 760 * (2 * receiverAuthority);
+  // Clamp throttle to the ESC's valid 1000-2000 us range.
+  throttle = constrain(rcPulseUs[RC_CH_THROTTLE], RC_MIN_US, RC_MAX_US);
+  receiverPitch = (int)stickToBipolar(rcPulseUs[RC_CH_PITCH], ANGLE_MAX_DEG);
+  receiverRoll = (int)stickToBipolar(rcPulseUs[RC_CH_ROLL], ANGLE_MAX_DEG);
+  receiverYaw = (int)stickToBipolar(rcPulseUs[RC_CH_YAW], YAW_MAX_RATE_DPS);
 }
 
-void pidCalc()
+// ============================================================================
+// PID / MIXER / MOTOR OUTPUT
+// ============================================================================
+void resetPid()
 {
-  pitchInput = 0; // reset pid inputs every cycle
-  rollInput = 0;
-  errorPitch = receiverPitch - pitch;
-  errorRoll = receiverRoll - roll;
-  if (abs(errorPitch) < 1)
-  {
-    errorPitch = 0;
-  }
-  if (abs(errorRoll) < 1)
-  {
-    errorRoll = 0;
-  }
-  integralInputPitch = pitchIGain * pitchSum;
-  integralInputRoll = rollIGain * rollSum;
-  if (integralInputPitch > 100)
-  {
-    integralInputPitch = 100;
-  }
-  else if (integralInputPitch < -100)
-  {
-    integralInputRoll = -100;
-  }
-
-  if (integralInputRoll > 100)
-  {
-    integralInputRoll = 100;
-  }
-  else if (integralInputRoll < -100)
-  {
-    integralInputRoll = -100;
-  }
-
-  pitchInput = pitchPGain * errorPitch + pitchDGain * (errorPitch - lastErrorPitch) + integralInputPitch;
-  rollInput = rollPGain * errorRoll + rollDGain * (errorRoll - lastErrorRoll) + integralInputRoll;
-  lastErrorPitch = errorPitch;
-  lastErrorRoll = errorRoll;
-  pitchSum += errorPitch;
-  rollSum += errorRoll;
+  rollPid.integral = 0.0f;
+  rollPid.lastError = 0.0f;
+  pitchPid.integral = 0.0f;
+  pitchPid.lastError = 0.0f;
+  yawPid.integral = 0.0f;
+  yawPid.lastError = 0.0f;
 }
 
+float computeAnglePid(float error, float gyroRate, float kp, float ki, float kd,
+                      float maxIOut, float maxOut, PidState &state,
+                      bool allowIntegral, float dt)
+{
+  float pTerm = kp * error;
+  float dTerm = -kd * gyroRate; // derivative on measurement (gyro damping)
+  float iTerm = ki * state.integral;
+  float outUnsat = pTerm + dTerm + iTerm;
+
+  if (!allowIntegral || ki <= 0.000001f)
+  {
+    state.integral = 0.0f;
+    iTerm = 0.0f;
+  }
+  else
+  {
+    // Conditional integration anti-windup + hard clamp on I contribution.
+    bool satHigh = (outUnsat > maxOut) && (error > 0.0f);
+    bool satLow = (outUnsat < -maxOut) && (error < 0.0f);
+    if (!satHigh && !satLow)
+    {
+      float candidate = state.integral + error * dt;
+      float maxIntegralState = maxIOut / ki;
+      state.integral = clampFloat(candidate, -maxIntegralState, maxIntegralState);
+    }
+    iTerm = ki * state.integral;
+    iTerm = clampFloat(iTerm, -maxIOut, maxIOut);
+  }
+
+  float out = pTerm + dTerm + iTerm;
+  return clampFloat(out, -maxOut, maxOut);
+}
+
+float computeRatePid(float error, float kp, float ki, float kd,
+                     float maxIOut, float maxOut, PidState &state,
+                     bool allowIntegral, float dt)
+{
+  float pTerm = kp * error;
+  float dTerm = 0.0f;
+  if (kd > 0.000001f && dt > 0.000001f)
+    dTerm = kd * (error - state.lastError) / dt;
+  state.lastError = error;
+
+  float iTerm = ki * state.integral;
+  float outUnsat = pTerm + dTerm + iTerm;
+
+  if (!allowIntegral || ki <= 0.000001f)
+  {
+    state.integral = 0.0f;
+    iTerm = 0.0f;
+  }
+  else
+  {
+    bool satHigh = (outUnsat > maxOut) && (error > 0.0f);
+    bool satLow = (outUnsat < -maxOut) && (error < 0.0f);
+    if (!satHigh && !satLow)
+    {
+      float candidate = state.integral + error * dt;
+      float maxIntegralState = maxIOut / ki;
+      state.integral = clampFloat(candidate, -maxIntegralState, maxIntegralState);
+    }
+    iTerm = ki * state.integral;
+    iTerm = clampFloat(iTerm, -maxIOut, maxIOut);
+  }
+
+  float out = pTerm + dTerm + iTerm;
+  return clampFloat(out, -maxOut, maxOut);
+}
+
+static inline int clampMotorUs(float value)
+{
+  if (value < (float)RC_MIN_US)
+    return RC_MIN_US;
+  if (value > (float)MOTOR_MAX_OUTPUT_US)
+    return MOTOR_MAX_OUTPUT_US;
+  return (int)(value + 0.5f);
+}
+
+void writeMotors(int m1, int m2, int m3, int m4)
+{
+  motorOutput[0] = m1;
+  motorOutput[1] = m2;
+  motorOutput[2] = m3;
+  motorOutput[3] = m4;
+  TIM4->CCR1 = (uint32_t)m1;
+  TIM4->CCR2 = (uint32_t)m2;
+  TIM4->CCR3 = (uint32_t)m3;
+  TIM4->CCR4 = (uint32_t)m4;
+}
+
+void motorsOff()
+{
+  writeMotors(RC_MIN_US, RC_MIN_US, RC_MIN_US, RC_MIN_US);
+}
+
+// ============================================================================
+// SAFETY STATE MACHINE
+// ============================================================================
+bool sticksCentered()
+{
+  return abs(rcPulseUs[RC_CH_ROLL] - RC_MID_US) <= ARM_STICK_CENTER_TOL_US &&
+         abs(rcPulseUs[RC_CH_PITCH] - RC_MID_US) <= ARM_STICK_CENTER_TOL_US;
+}
+
+void updateArmState(uint32_t nowMs)
+{
+  if (!rcSignalValid || !imuHealthy)
+  {
+    // Immediate motor cutoff on RC loss, invalid signal, or IMU fault.
+    armed = false;
+    armGestureActive = false;
+    disarmGestureActive = false;
+    failsafeLatched = true;
+    resetPid();
+    motorsOff();
+    return;
+  }
+
+  if (failsafeLatched)
+    failsafeLatched = false;
+
+  bool throttleLow = (rcPulseUs[RC_CH_THROTTLE] <= ARM_THROTTLE_MAX_US);
+  int yawPulse = rcPulseUs[RC_CH_YAW];
+
+  if (!armed)
+  {
+    bool armCondition = throttleLow &&
+                        sticksCentered() &&
+                        (yawPulse >= ARM_YAW_RIGHT_MIN_US);
+    if (armCondition)
+    {
+      if (!armGestureActive)
+      {
+        armGestureActive = true;
+        armGestureStartMs = nowMs;
+      }
+      else if ((uint32_t)(nowMs - armGestureStartMs) >= ARM_HOLD_MS)
+      {
+        armed = true;
+        armGestureActive = false;
+        disarmGestureActive = false;
+        resetPid();
+      }
+    }
+    else
+    {
+      armGestureActive = false;
+    }
+  }
+  else
+  {
+    bool disarmCondition = throttleLow && (yawPulse <= DISARM_YAW_LEFT_MAX_US);
+    if (disarmCondition)
+    {
+      if (!disarmGestureActive)
+      {
+        disarmGestureActive = true;
+        disarmGestureStartMs = nowMs;
+      }
+      else if ((uint32_t)(nowMs - disarmGestureStartMs) >= DISARM_HOLD_MS)
+      {
+        armed = false;
+        disarmGestureActive = false;
+        resetPid();
+      }
+    }
+    else
+    {
+      disarmGestureActive = false;
+    }
+  }
+}
+
+void updateMotors(float dt)
+{
+  if (!armed || !rcSignalValid || !imuHealthy)
+  {
+    resetPid();
+    motorsOff();
+    return;
+  }
+
+  int throttleCmd = constrain(rcPulseUs[RC_CH_THROTTLE], RC_MIN_US, RC_MAX_US);
+  if (throttleCmd <= THROTTLE_ACTIVE_MIN_US)
+  {
+    // Armed but throttle at idle: hold motors at 1000 us and clear I-term.
+    resetPid();
+    motorsOff();
+    return;
+  }
+
+  float rollTarget = stickToBipolar(rcPulseUs[RC_CH_ROLL], ANGLE_MAX_DEG);
+  float pitchTarget = stickToBipolar(rcPulseUs[RC_CH_PITCH], ANGLE_MAX_DEG);
+  float yawRateTarget = stickToBipolar(rcPulseUs[RC_CH_YAW], YAW_MAX_RATE_DPS);
+
+  float rollError = rollTarget - roll;
+  float pitchError = pitchTarget - pitch;
+  float yawError = yawRateTarget - yawRate;
+
+  bool allowIntegral = armed && (throttleCmd > THROTTLE_ACTIVE_MIN_US);
+
+  float rollCorrection = computeAnglePid(
+      rollError, gyroRollRate,
+      PID_ROLL_KP, PID_ROLL_KI, PID_ROLL_KD,
+      PID_ANGLE_MAX_I_OUTPUT_US, PID_ANGLE_MAX_OUTPUT_US,
+      rollPid, allowIntegral, dt);
+
+  float pitchCorrection = computeAnglePid(
+      pitchError, gyroPitchRate,
+      PID_PITCH_KP, PID_PITCH_KI, PID_PITCH_KD,
+      PID_ANGLE_MAX_I_OUTPUT_US, PID_ANGLE_MAX_OUTPUT_US,
+      pitchPid, allowIntegral, dt);
+
+  float yawCorrection = computeRatePid(
+      yawError,
+      PID_YAW_KP, PID_YAW_KI, PID_YAW_KD,
+      PID_YAW_MAX_I_OUTPUT_US, PID_YAW_MAX_OUTPUT_US,
+      yawPid, allowIntegral, dt);
+
+  // Standard X-frame mixer:
+  //   M1 FL: +roll -pitch +yaw
+  //   M2 FR: -roll -pitch -yaw
+  //   M3 RL: +roll +pitch -yaw
+  //   M4 RR: -roll +pitch +yaw
+  float rollMix = MIX_ROLL_SIGN * rollCorrection;
+  float pitchMix = MIX_PITCH_SIGN * pitchCorrection;
+  float yawMix = MIX_YAW_SIGN * yawCorrection;
+  float baseThrottle = (float)throttleCmd;
+
+  float m1 = baseThrottle + rollMix - pitchMix + yawMix;
+  float m2 = baseThrottle - rollMix - pitchMix - yawMix;
+  float m3 = baseThrottle + rollMix + pitchMix - yawMix;
+  float m4 = baseThrottle - rollMix + pitchMix + yawMix;
+
+  writeMotors(clampMotorUs(m1), clampMotorUs(m2), clampMotorUs(m3), clampMotorUs(m4));
+}
+
+// ============================================================================
+// OLED STATUS SCREEN (chunked, non-blocking)
+// ============================================================================
+void oledSendChunk(uint8_t chunkIndex)
+{
+  if (!oledPresent)
+    return;
+  if (chunkIndex >= OLED_TOTAL_CHUNKS)
+    return;
+
+  uint8_t page = chunkIndex / OLED_CHUNKS_PER_PAGE;
+  uint8_t col = (uint8_t)((chunkIndex % OLED_CHUNKS_PER_PAGE) * OLED_CHUNK_BYTES);
+  uint8_t *buffer = display.getBuffer();
+  if (buffer == NULL)
+    return;
+
+  // SSD1306 commands: page addressing mode, page, column low/high nibble.
+  Wire1.beginTransmission(OLED_I2C_ADDR);
+  Wire1.write((uint8_t)0x00); // command stream
+  Wire1.write((uint8_t)0x20); Wire1.write((uint8_t)0x02); // page addressing
+  Wire1.write((uint8_t)(0xB0 | (page & 0x07)));
+  Wire1.write((uint8_t)(0x00 | (col & 0x0F)));
+  Wire1.write((uint8_t)(0x10 | ((col >> 4) & 0x0F)));
+  Wire1.endTransmission();
+
+  Wire1.beginTransmission(OLED_I2C_ADDR);
+  Wire1.write((uint8_t)0x40); // data stream
+  for (uint8_t i = 0; i < OLED_CHUNK_BYTES; i++)
+  {
+    Wire1.write(buffer[(uint16_t)page * SCREEN_WIDTH + col + i]);
+  }
+  Wire1.endTransmission();
+}
+
+void drawOledStatus()
+{
+  if (!oledPresent)
+    return;
+
+  char line[24];
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(0, 0);
+
+  int battDeci = (int)lroundf(batteryVoltage * 10.0f);
+  if (battDeci < 0)
+    battDeci = 0;
+  snprintf(line, sizeof(line), "%s %d.%dV %3dHz",
+           armed ? "ARMED" : "DISARM",
+           battDeci / 10,
+           battDeci % 10,
+           (int)(loopHz + 0.5f));
+  display.println(line);
+
+  display.setCursor(0, 8);
+  // Live transmitter roll/pitch/yaw pulse widths after normalization
+  // (1000 us = full left/low, 1500 us = centered, 2000 us = full right/high).
+  snprintf(line, sizeof(line), "R%04d P%04d Y%04d",
+           rcPulseUs[RC_CH_ROLL],
+           rcPulseUs[RC_CH_PITCH],
+           rcPulseUs[RC_CH_YAW]);
+  display.println(line);
+
+  display.setCursor(0, 16);
+  const char *status;
+  bool throttleActive = rcSignalValid &&
+                        rcPulseUs[RC_CH_THROTTLE] > THROTTLE_ACTIVE_MIN_US;
+  if (!imuHealthy)
+    status = "IMU ERROR";
+  else if (!rcSignalValid)
+    status = "RC FAILSAFE";
+  else if (batteryCritical)
+    status = "BATT CRITICAL";
+  else if (batteryLow)
+    status = "LOW BATTERY";
+  else if (!armed)
+  {
+    // Show which arming condition is still missing.
+    if (rcPulseUs[RC_CH_THROTTLE] > ARM_THROTTLE_MAX_US)
+      status = "ARM: THR LOW";
+    else if (!sticksCentered())
+      status = "ARM: CENTER R/P";
+    else if (rcPulseUs[RC_CH_YAW] < ARM_YAW_RIGHT_MIN_US)
+      status = "ARM: YAW RIGHT";
+    else
+    {
+      uint32_t heldMs = armGestureActive
+                            ? (uint32_t)(millis() - armGestureStartMs)
+                            : 0UL;
+      snprintf(line, sizeof(line), "ARMING %lu.%lus",
+               (unsigned long)(heldMs / 1000UL),
+               (unsigned long)((heldMs / 100UL) % 10UL));
+      status = line;
+    }
+  }
+  else if (loopOverrun)
+    status = "LOOP OVERRUN";
+  else
+  {
+    snprintf(line, sizeof(line), "THR %04d %s",
+             rcPulseUs[RC_CH_THROTTLE], throttleActive ? "ACTIVE" : "IDLE");
+    status = line;
+  }
+  display.println(status);
+
+  display.setCursor(0, 24);
+  snprintf(line, sizeof(line), "M%04d %04d %04d %04d",
+           motorOutput[0], motorOutput[1], motorOutput[2], motorOutput[3]);
+  display.println(line);
+}
+
+void oledUpdateStart(uint32_t nowMs)
+{
+  bool allowed = oledPresent && (!armed || BENCH_TEST_MODE);
+  if (!allowed)
+  {
+    oledFrameActive = false;
+    return;
+  }
+  if (!oledFrameActive &&
+      (uint32_t)(nowMs - oledLastFrameMs) >= OLED_REFRESH_INTERVAL_MS)
+  {
+    drawOledStatus();
+    oledFrameActive = true;
+    oledChunkIndex = 0;
+    oledLastFrameMs = nowMs;
+  }
+}
+
+void oledUpdateStep()
+{
+  if (!oledPresent)
+    return;
+  if (armed && !BENCH_TEST_MODE)
+  {
+    oledFrameActive = false;
+    return;
+  }
+  if (!oledFrameActive)
+    return;
+  oledSendChunk(oledChunkIndex);
+  oledChunkIndex++;
+  if (oledChunkIndex >= OLED_TOTAL_CHUNKS)
+    oledFrameActive = false;
+}
+
+// ============================================================================
+// BATTERY / LED HELPERS
+// ============================================================================
+float readBatteryVoltage()
+{
+  return (float)analogRead(BATTERY_ADC_PIN) * BATTERY_ADC_SCALE;
+}
+
+void updateLeds()
+{
+  // PB3 = armed indicator, PB4 = error/fault indicator (same pins as before).
+  digitalWrite(PB3, armed ? HIGH : LOW);
+  bool error = !imuHealthy || !rcSignalValid || batteryLow ||
+               batteryCritical || loopOverrun;
+  digitalWrite(PB4, error ? HIGH : LOW);
+}
+
+// ============================================================================
+// SETUP
+// ============================================================================
 void setup()
 {
   Serial.begin(57600);
-  Wire1.begin();
+  analogReadResolution(12); // battery calibration assumes full 12-bit ADC range
 
-  batteryVoltage = 11.1/3.3*(float)analogRead(4)/112.81;
- 
-  //Display stuff
-  display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
-  display.clearDisplay(); 
-  display.setTextSize(1);                  
-  display.setTextColor(WHITE);
-  display.setCursor(0,0);     
-  String buf;
-  buf += F("Battery Voltage:");
-  buf += String(batteryVoltage, 6);           
-  display.println("SETUP COMPLETED");
-  display.println(buf);
-  display.display();
+  // PB3/PB4 are JTAG pins by default on STM32F103. Disable JTAG (keep SWD)
+  // so the existing error/status LED pins work as GPIO. Pins unchanged.
+  RCC->APB2ENR |= (1UL << 0); // AFIO clock enable
+  AFIO->MAPR = (AFIO->MAPR & ~(7UL << 24)) | (2UL << 24); // SWJ_CFG=010
 
-//everything else
-  setupTimers();
   pinMode(PB3, OUTPUT);
   pinMode(PB4, OUTPUT);
+  digitalWrite(PB3, LOW);
   digitalWrite(PB4, LOW);
-  delay(250);
-  startGyro();
-  delay(250);
-  loopTimer = micros();
-  digitalWrite(PB3, HIGH);
+
+  setupTimers(); // all four motors immediately get safe 1000 us pulses
+
+  Wire1.begin();
+  Wire1.setClock(400000); // same I2C pins, faster bus
+
+  batteryVoltage = readBatteryVoltage();
+  batteryLow = batteryVoltage < BATTERY_LOW_V;
+  batteryCritical = batteryVoltage < BATTERY_CRITICAL_V;
+
+  oledPresent = display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR);
+  Wire1.setClock(400000); // ensure 400 kHz after display init
+  if (oledPresent)
+  {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(WHITE);
+    display.setCursor(0, 0);
+    display.println("FC BOOT");
+    display.println("Calibrating IMU...");
+    display.display(); // one-time startup screen only
+  }
+
+  bool gyroReady = startGyro();
+  if (gyroReady && !calibrateGyro())
+    gyroReady = false;
+
+  if (gyroReady)
+  {
+    imuHealthy = true;
+    attitudeInitialized = false;
+    if (!readOrientation(0.0f))
+    {
+      imuHealthy = false;
+      gyroReady = false;
+    }
+  }
+  else
+  {
+    imuHealthy = false;
+  }
+
+  if (oledPresent)
+  {
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println(gyroReady ? "IMU OK" : "IMU ERROR");
+    display.print("BAT ");
+    display.print(batteryVoltage, 1);
+    display.println("V");
+    display.println(BENCH_TEST_MODE ? "BENCH MODE" : "FLIGHT MODE");
+    display.display();
+  }
+
+  resetPid();
+  motorsOff();
+  lastLoopStartUs = micros();
+  oledLastFrameMs = millis();
 }
 
+// ============================================================================
+// MAIN CONTROL LOOP
+// ============================================================================
 void loop()
 {
-  batteryVoltage =batteryVoltage*0.92+ (float)analogRead(4)/112.81*0.08;
-  readOrientation();
-  scaleReceiver();
-  pidCalc();
-  Serial.print("Roll: ");
-  Serial.println(rawReceiverRoll);
-  Serial.print("Pitch: ");
-  Serial.println(rawReceiverPitch);
-  Serial.print("Yaw: ");
-  Serial.println(rawReceiverYaw);
-  Serial.print("Throttle: ");
-  Serial.println(rawReceiverThrottle);
+  uint32_t loopStartUs = micros();
+  uint32_t nowMs = millis();
 
-//safety check
-  if (throttle>1001){
-    // TIM4->CCR1 = throttle - pitchInput + rollInput; // send throttle signal to motor top left white
-    // TIM4->CCR2 = throttle - pitchInput - rollInput; // send throttle signal to motor top right white
-    // TIM4->CCR3 = throttle - pitchInput + rollInput; // send throttle signal to motor bottom left red
-    // TIM4->CCR4 = throttle - pitchInput - rollInput; // send throttle signal to motor bottom right red
-    TIM4->CCR1 = throttle; // send throttle signal to motor bottom right red
-  }
-  else {
-    // if throttle is set to zero turn off the motors, this is a safety lock
-    TIM4->CCR1 = 1000; // send throttle signal to motor top left white
-    TIM4->CCR2 = 1000; // send throttle signal to motor top left white
-    TIM4->CCR3 = 1000; // send throttle signal to motor top left white
-    TIM4->CCR4 = 1000; // send throttle signal to motor top left white
-  }
+  // Compute actual loop dt (clamped for safety if a stall occurs).
+  float dt = (float)(uint32_t)(loopStartUs - lastLoopStartUs) * 1e-6f;
+  if (dt <= 0.0005f || dt > 0.1f)
+    dt = 1.0f / (float)CONTROL_LOOP_HZ;
+  lastLoopStartUs = loopStartUs;
 
-  if (micros() - loopTimer > 4050)
+  float instantHz = 1.0f / dt;
+  loopHz = loopHz * 0.95f + instantHz * 0.05f;
+
+  // 1) Receiver snapshot / validation / timeout.
+  updateReceiver(nowMs);
+
+  // 2) Battery filter (fixed scale applied consistently).
+  batteryVoltage = batteryVoltage * BATTERY_FILTER_ALPHA +
+                   readBatteryVoltage() * (1.0f - BATTERY_FILTER_ALPHA);
+  batteryLow = batteryVoltage < BATTERY_LOW_V;
+  batteryCritical = batteryVoltage < BATTERY_CRITICAL_V;
+
+  // 3) IMU read + sensor fusion.
+  if (imuHealthy)
+  {
+    if (readOrientation(dt))
     {
-      digitalWrite(PB4, HIGH); // throw an error if refresh rate is lower than 250 Hz, this affects angle calculation
-      display.clearDisplay(); 
-      display.println("ERROR: PROCESSING TIME EXCEEDED");
-      display.display();
+      imuFailCount = 0;
     }
-  while (micros() - loopTimer < 4000)
-    ; // We wait until 4000us are passed.
-  loopTimer = micros();
+    else if (++imuFailCount >= IMU_FAIL_LIMIT)
+    {
+      imuHealthy = false;
+    }
+  }
+
+  // 4) Scaling + safety interlock + motor output.
+  scaleReceiver();
+  updateArmState(nowMs);
+  updateMotors(dt);
+
+  // 5) Control-loop overrun detection. Measure the flight-control work only:
+  // the OLED refresh does its own chunked UI work and must not flag a fault
+  // (otherwise the error LED blinks once per OLED frame). Compute before
+  // updateLeds so the LED reflects the current iteration, not the last one.
+  uint32_t busyUs = micros() - loopStartUs;
+  loopOverrun = (busyUs > LOOP_PERIOD_US);
+
+  // 6) Status LEDs.
+  updateLeds();
+
+  // 7) Non-blocking OLED: one small chunk per loop when permitted.
+  oledUpdateStart(nowMs);
+  oledUpdateStep();
+
+  // 8) Fixed-rate pacing to 250 Hz.
+  while ((uint32_t)(micros() - loopStartUs) < LOOP_PERIOD_US)
+  {
+    // busy-wait for deterministic period
+  }
 }
