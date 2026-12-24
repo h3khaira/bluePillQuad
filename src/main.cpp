@@ -39,12 +39,12 @@
 // KP: microseconds of motor differential per degree of angle error.
 // KI: microseconds per (degree * second) of accumulated angle error.
 // KD: microseconds per (degree/second) of measured gyro rate (rate damping).
-#define PID_ROLL_KP 4.0f
-#define PID_ROLL_KI 0.05f
-#define PID_ROLL_KD 0.35f
-#define PID_PITCH_KP 4.0f
-#define PID_PITCH_KI 0.05f
-#define PID_PITCH_KD 0.35f
+#define PID_ROLL_KP 3.2f
+#define PID_ROLL_KI 0.03f
+#define PID_ROLL_KD 0.45f
+#define PID_PITCH_KP 3.2f
+#define PID_PITCH_KI 0.03f
+#define PID_PITCH_KD 0.45f
 
 #define PID_ANGLE_MAX_OUTPUT_US 250.0f
 #define PID_ANGLE_MAX_I_OUTPUT_US 40.0f
@@ -97,15 +97,20 @@
 #define GYRO_CAL_MAX_BIAS_LSB 1000.0f
 #define IMU_FAIL_LIMIT 5             // consecutive read failures before fault
 
-// Axis sign configuration. Verify with props off if the airframe/IMU is
-// mounted differently; keep roll/pitch/yaw consistent with the mixer below.
+// Axis sign configuration. Conventions used throughout the controller:
+//   +pitch = nose UP
+//   +roll  = RIGHT side DOWN
+//   +yaw   = clockwise/right (viewed from above)
+// Keep these consistent with the mixer below.
 #define GYRO_PITCH_SIGN (+1.0f)
-#define GYRO_ROLL_SIGN (+1.0f)
-#define GYRO_YAW_SIGN (-1.0f)        // raw +Z is CCW/left; -1 makes yaw-right +
+#define GYRO_ROLL_SIGN (-1.0f)
+#define GYRO_YAW_SIGN (+1.0f)        // raw +Z is CW/right with this IMU mounting
 
-// Mixer sign configuration. Flip MIX_YAW_SIGN if yaw turns opposite to command.
+// Mixer sign configuration. With the conventions above, positive pitch
+// correction must speed the FRONT motors (so pitch is inverted relative to
+// the raw mixer table), while positive roll correction speeds the LEFT motors.
 #define MIX_ROLL_SIGN (+1.0f)
-#define MIX_PITCH_SIGN (+1.0f)
+#define MIX_PITCH_SIGN (-1.0f)
 #define MIX_YAW_SIGN (+1.0f)
 
 // --- Battery monitoring (PA4, existing wiring unchanged) --------------------
@@ -148,12 +153,11 @@
 //   PA3 = TIM2_CH4 = throttle
 //   PA6 = TIM3_CH1 = yaw
 //   PA7 = TIM3_CH2 = unused
-// Existing motor mapping (unchanged):
-//   PB6 = TIM4_CH1 = M1 = front-left
-//   PB7 = TIM4_CH2 = M2 = front-right
-//   PB8 = TIM4_CH3 = M3 = rear-left
-//   PB9 = TIM4_CH4 = M4 = rear-right
-// (Standard X mapping assumed; verify with props off.)
+// Motor wiring (verified against actual wiring):
+//   PB6 = TIM4_CH1 = front-left  (logical M1)
+//   PB7 = TIM4_CH2 = front-right (logical M2)
+//   PB8 = TIM4_CH3 = rear-right  (logical M4)
+//   PB9 = TIM4_CH4 = rear-left   (logical M3)
 
 // ============================================================================
 // GLOBALS
@@ -563,7 +567,7 @@ bool readOrientation(float dt)
   float accNorm = sqrtf(ax * ax + ay * ay + az * az);
 
   accPitch = atan2f(ay, sqrtf(ax * ax + az * az)) * 57.29578f;
-  accRoll = -atan2f(ax, sqrtf(ay * ay + az * az)) * 57.29578f;
+  accRoll = atan2f(ax, sqrtf(ay * ay + az * az)) * 57.29578f;
 
   if (!attitudeInitialized)
   {
@@ -773,10 +777,10 @@ void writeMotors(int m1, int m2, int m3, int m4)
   motorOutput[1] = m2;
   motorOutput[2] = m3;
   motorOutput[3] = m4;
-  TIM4->CCR1 = (uint32_t)m1;
-  TIM4->CCR2 = (uint32_t)m2;
-  TIM4->CCR3 = (uint32_t)m3;
-  TIM4->CCR4 = (uint32_t)m4;
+  TIM4->CCR1 = (uint32_t)m1; // PB6: front-left
+  TIM4->CCR2 = (uint32_t)m2; // PB7: front-right
+  TIM4->CCR3 = (uint32_t)m4; // PB8: rear-right (m4)
+  TIM4->CCR4 = (uint32_t)m3; // PB9: rear-left  (m3)
 }
 
 void motorsOff()
