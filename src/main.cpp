@@ -24,6 +24,14 @@
 #define CONTROL_LOOP_HZ 250
 #define LOOP_PERIOD_US (1000000UL / CONTROL_LOOP_HZ)
 
+// --- Independent watchdog (opt-in) ------------------------------------------
+// IWDG resets the MCU (and cuts motors via setup()'s 1000 us init) if the main
+// loop hangs for > ~19 ms. DISABLED by default: on STM32F1 the IWDG survives a
+// system reset and would keep resetting the HID bootloader during flashing
+// (bricking upload). Enable only after final flashing, immediately before
+// flight. Feed happens once per loop() iteration.
+#define ENABLE_IWDG 0
+
 // --- Bench-test safety ------------------------------------------------------
 // BENCH_TEST_MODE = 1: props-off bench mode. Motor outputs are hard-capped at
 // BENCH_MAX_OUTPUT_US (and the OLED shows live motor outputs even when armed).
@@ -79,6 +87,7 @@
 #define RC_VALID_MIN_US 800
 #define RC_VALID_MAX_US 2200
 #define RC_FAILSAFE_TIMEOUT_MS 100UL
+#define FAILSAFE_DESCENT_MS 250UL // graceful motor ramp-down on RC signal loss
 
 // Raw pulse endpoints measured from the original working receiver setup.
 // Captured pulses are remapped from this range onto the standard 1000-2000 us
@@ -102,6 +111,13 @@
 #define ARM_HOLD_MS 1500UL
 #define DISARM_HOLD_MS 1000UL
 #define THROTTLE_ACTIVE_MIN_US 1120 // below this: idle, reset PIDs/ramp
+
+// --- Accelerometer level calibration (stick gesture) ------------------------
+// Disarmed + throttle low + pitch stick full up, held LEVEL_CAL_HOLD_MS, stores
+// the current accelerometer tilt as the "level" reference. Corrects IMU
+// mounting / CG offset so self-level holds true horizontal.
+#define LEVEL_CAL_HOLD_MS 1500UL
+#define LEVEL_CAL_PITCH_MIN_US 1850
 
 // --- IMU / sensor fusion ----------------------------------------------------
 #define MPU6050_ADDR 0x68
@@ -146,6 +162,7 @@
 #define BATTERY_FILTER_ALPHA 0.92f
 #define BATTERY_LOW_V 10.5f       // ~3.5 V/cell warning
 #define BATTERY_CRITICAL_V 9.9f   // ~3.3 V/cell warning
+#define BATTERY_CRIT_SLEW_US_PER_S 3000.0f // fast throttle ramp-down on critical low battery
 
 // --- OLED status screen (non-blocking chunked updates) ----------------------
 #define OLED_I2C_ADDR 0x3C
@@ -215,6 +232,16 @@ float accRollFilt = 0.0f, accPitchFilt = 0.0f;
 bool attitudeInitialized = false;
 bool imuHealthy = false;
 uint8_t imuFailCount = 0;
+uint8_t i2cRecoveryAttempts = 0;
+
+// Raw accelerometer angles (before level offset) and the calibrated "level"
+// reference. Subtracted from the accel angles so self-level holds true level.
+float accRollRaw = 0.0f, accPitchRaw = 0.0f;
+float accRollOffset = 0.0f, accPitchOffset = 0.0f;
+bool levelCalActive = false;
+uint32_t levelCalStartMs = 0;
+float levelCalRollSum = 0.0f, levelCalPitchSum = 0.0f;
+uint16_t levelCalCount = 0;
 
 // Receiver snapshot in microseconds.
 int rcPulseUs[6] = {0, 0, 0, 0, 0, 0};
@@ -241,7 +268,8 @@ bool armGestureActive = false;
 bool disarmGestureActive = false;
 uint32_t armGestureStartMs = 0;
 uint32_t disarmGestureStartMs = 0;
-bool failsafeLatched = false;
+bool failsafeDescent = false;
+uint32_t failsafeDescentStartMs = 0;
 
 // Loop / battery / status.
 uint32_t lastLoopStartUs = 0;
@@ -494,6 +522,33 @@ bool readMpuRaw(uint8_t *buf)
   return true;
 }
 
+// Recover a stuck I2C bus by bit-banging SCL to release a slave holding SDA
+// low, then re-initialize Wire1. PB10=SCL, PB11=SDA (existing I2C2 pins,
+// unchanged). Called only on repeated IMU read failures.
+void i2cBusRecover()
+{
+  pinMode(PB10, OUTPUT_OPEN_DRAIN);
+  pinMode(PB11, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PB11, HIGH); // release SDA
+  digitalWrite(PB10, HIGH);
+  delayMicroseconds(5);
+  for (uint8_t i = 0; i < 16; i++) // clock out any slave stuck mid-byte
+  {
+    digitalWrite(PB10, LOW);
+    delayMicroseconds(5);
+    digitalWrite(PB10, HIGH);
+    delayMicroseconds(5);
+  }
+  digitalWrite(PB11, LOW); // generate STOP: SDA low -> high with SCL high
+  digitalWrite(PB10, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(PB11, HIGH);
+  delayMicroseconds(5);
+  Wire1.end();
+  Wire1.begin();
+  Wire1.setClock(400000);
+}
+
 static inline int16_t combineBytes(uint8_t hi, uint8_t lo)
 {
   return (int16_t)(((uint16_t)hi << 8) | (uint16_t)lo);
@@ -651,10 +706,12 @@ bool readOrientation(float dt)
   float ax = (float)rawXAcc;
   float ay = (float)rawYAcc;
   float az = (float)rawZAcc;
-  float accNorm = sqrtf(ax * ax + ay * ay + az * az);
+  float accNormSq = ax * ax + ay * ay + az * az;
 
-  accPitch = atan2f(ay, sqrtf(ax * ax + az * az)) * 57.29578f;
-  accRoll = atan2f(ax, sqrtf(ay * ay + az * az)) * 57.29578f;
+  accPitchRaw = atan2f(ay, sqrtf(ax * ax + az * az)) * 57.29578f;
+  accRollRaw = atan2f(ax, sqrtf(ay * ay + az * az)) * 57.29578f;
+  accPitch = accPitchRaw - accPitchOffset;
+  accRoll = accRollRaw - accRollOffset;
 
   if (!attitudeInitialized)
   {
@@ -675,7 +732,7 @@ bool readOrientation(float dt)
     yaw = wrapDegrees(yaw);
 
     // Only trust accelerometer if magnitude is plausible (~0.37 g to 2.9 g).
-    if (accNorm > 1500.0f && accNorm < 12000.0f)
+    if (accNormSq > 2250000.0f && accNormSq < 144000000.0f)
     {
       accRollFilt += ACC_LPF_ALPHA * (accRoll - accRollFilt);
       accPitchFilt += ACC_LPF_ALPHA * (accPitch - accPitchFilt);
@@ -701,20 +758,38 @@ static inline int normalizeReceiverPulse(int pulse)
          (int)(((int32_t)(pulse - RC_RAW_MIN_US) * outSpan + rawSpan / 2) / rawSpan);
 }
 
+static inline int32_t receiverRawValue(uint8_t i)
+{
+  switch (i)
+  {
+    case RC_PIN_A0: return rawReceiverA0;
+    case RC_PIN_A1: return rawReceiverA1;
+    case RC_PIN_A2: return rawReceiverA2;
+    case RC_PIN_A3: return rawReceiverA3;
+    case RC_PIN_A6: return rawReceiverA6;
+    default:        return rawReceiverA7;
+  }
+}
+
 void updateReceiver(uint32_t nowMs)
 {
   int32_t snap[6];
   uint32_t counts[6];
 
-  snap[RC_PIN_A0] = rawReceiverA0;
-  snap[RC_PIN_A1] = rawReceiverA1;
-  snap[RC_PIN_A2] = rawReceiverA2;
-  snap[RC_PIN_A3] = rawReceiverA3;
-  snap[RC_PIN_A6] = rawReceiverA6;
-  snap[RC_PIN_A7] = rawReceiverA7;
-
+  // Snapshot each channel consistently. The capture ISR updates both the pulse
+  // width and the edge count; if it fires between the two reads, the new count
+  // would be paired with a stale width. Re-read the count and retry once.
   for (uint8_t i = 0; i < 6; i++)
-    counts[i] = rcEdgeCount[i];
+  {
+    for (uint8_t retry = 0; retry < 2; retry++)
+    {
+      uint32_t c1 = rcEdgeCount[i];
+      snap[i] = receiverRawValue(i);
+      counts[i] = rcEdgeCount[i];
+      if (counts[i] == c1)
+        break;
+    }
+  }
 
   for (uint8_t i = 0; i < 6; i++)
   {
@@ -901,29 +976,79 @@ bool sticksCentered()
          abs(rcPulseUs[RC_CH_PITCH] - RC_MID_US) <= ARM_STICK_CENTER_TOL_US;
 }
 
+// Disarmed + throttle low + pitch stick full up, held for LEVEL_CAL_HOLD_MS,
+// stores the average raw accel tilt as the "level" reference (see H3 fix).
+void updateCalibrationGestures(uint32_t nowMs)
+{
+  if (armed || !imuHealthy)
+  {
+    levelCalActive = false;
+    return;
+  }
+
+  bool throttleLow = rcPulseUs[RC_CH_THROTTLE] <= ARM_THROTTLE_MAX_US;
+  bool pitchUp = rcPulseUs[RC_CH_PITCH] >= LEVEL_CAL_PITCH_MIN_US;
+
+  if (throttleLow && pitchUp)
+  {
+    if (!levelCalActive)
+    {
+      levelCalActive = true;
+      levelCalStartMs = nowMs;
+      levelCalRollSum = 0.0f;
+      levelCalPitchSum = 0.0f;
+      levelCalCount = 0;
+    }
+    levelCalRollSum += accRollRaw;
+    levelCalPitchSum += accPitchRaw;
+    levelCalCount++;
+    if ((uint32_t)(nowMs - levelCalStartMs) >= LEVEL_CAL_HOLD_MS && levelCalCount > 0)
+    {
+      accRollOffset = levelCalRollSum / (float)levelCalCount;
+      accPitchOffset = levelCalPitchSum / (float)levelCalCount;
+      // Re-level attitude to the new reference immediately.
+      roll = 0.0f;
+      pitch = 0.0f;
+      accRollFilt = 0.0f;
+      accPitchFilt = 0.0f;
+      levelCalActive = false;
+    }
+  }
+  else
+  {
+    levelCalActive = false;
+  }
+}
+
 void updateArmState(uint32_t nowMs)
 {
   if (!rcSignalValid || !imuHealthy)
   {
-    // Immediate motor cutoff on RC loss, invalid signal, or IMU fault.
+    // RC loss: begin a brief graceful motor ramp-down (deferred to
+    // updateMotors) instead of an instant cut. IMU fault: no attitude
+    // reference, so cut motors immediately.
+    if (!rcSignalValid && armed)
+    {
+      failsafeDescent = true;
+      failsafeDescentStartMs = nowMs;
+    }
     armed = false;
     armGestureActive = false;
     disarmGestureActive = false;
-    failsafeLatched = true;
     resetPid();
+    if (!rcSignalValid)
+      return; // defer ramp-down to updateMotors
     motorsOff();
     return;
   }
-
-  if (failsafeLatched)
-    failsafeLatched = false;
 
   bool throttleLow = (rcPulseUs[RC_CH_THROTTLE] <= ARM_THROTTLE_MAX_US);
   int yawPulse = rcPulseUs[RC_CH_YAW];
 
   if (!armed)
   {
-    bool armCondition = throttleLow &&
+    bool armCondition = !batteryCritical &&
+                        throttleLow &&
                         sticksCentered() &&
                         (yawPulse >= ARM_YAW_RIGHT_MIN_US);
     if (armCondition)
@@ -972,6 +1097,30 @@ void updateArmState(uint32_t nowMs)
 
 void updateMotors(float dt)
 {
+  if (failsafeDescent)
+  {
+    uint32_t elapsed = (uint32_t)(millis() - failsafeDescentStartMs);
+    if (elapsed >= FAILSAFE_DESCENT_MS)
+    {
+      failsafeDescent = false;
+      resetPid();
+      smoothedThrottleUs = RC_MIN_US;
+      motorsOff();
+    }
+    else
+    {
+      // Linear ramp from pre-loss throttle down to idle over the window.
+      float frac = (float)elapsed / (float)FAILSAFE_DESCENT_MS;
+      float out = (float)RC_MIN_US +
+                  (smoothedThrottleUs - (float)RC_MIN_US) * (1.0f - frac);
+      int o = (int)(out + 0.5f);
+      if (o < RC_MIN_US)
+        o = RC_MIN_US;
+      writeMotors(o, o, o, o);
+    }
+    return;
+  }
+
   if (!armed || !rcSignalValid || !imuHealthy)
   {
     resetPid();
@@ -981,7 +1130,17 @@ void updateMotors(float dt)
   }
 
   int throttleCmd = constrain(rcPulseUs[RC_CH_THROTTLE], RC_MIN_US, RC_MAX_US);
-  if (throttleCmd <= THROTTLE_ACTIVE_MIN_US)
+
+  // Critical battery: force a controlled descent by driving the throttle
+  // target to idle with a faster slew (attitude P/D stays active to hold level).
+  float slewRate = THROTTLE_SLEW_US_PER_S;
+  if (batteryCritical)
+  {
+    throttleCmd = RC_MIN_US;
+    slewRate = BATTERY_CRIT_SLEW_US_PER_S;
+  }
+
+  if (throttleCmd <= THROTTLE_ACTIVE_MIN_US && !batteryCritical)
   {
     // Armed but below safe takeoff threshold: idle, clear all PID state.
     resetPid();
@@ -993,7 +1152,7 @@ void updateMotors(float dt)
   // Smooth linear throttle ramp from idle to avoid a twitchy liftoff.
   if (smoothedThrottleUs < (float)RC_MIN_US)
     smoothedThrottleUs = RC_MIN_US;
-  float maxThrottleStep = THROTTLE_SLEW_US_PER_S * dt;
+  float maxThrottleStep = slewRate * dt;
   float throttleDelta = (float)throttleCmd - smoothedThrottleUs;
   if (throttleDelta > maxThrottleStep)
     smoothedThrottleUs += maxThrottleStep;
@@ -1141,7 +1300,9 @@ void drawOledStatus()
   else if (!armed)
   {
     // Show which arming condition is still missing.
-    if (rcPulseUs[RC_CH_THROTTLE] > ARM_THROTTLE_MAX_US)
+    if (levelCalActive)
+      status = "CAL LEVEL...";
+    else if (rcPulseUs[RC_CH_THROTTLE] > ARM_THROTTLE_MAX_US)
       status = "ARM: THR LOW";
     else if (!sticksCentered())
       status = "ARM: CENTER R/P";
@@ -1227,6 +1388,32 @@ void updateLeds()
 }
 
 // ============================================================================
+// INDEPENDENT WATCHDOG (opt-in)
+// ============================================================================
+#if ENABLE_IWDG
+static void iwdgInit()
+{
+  RCC->CSR |= RCC_CSR_LSION;          // enable LSI (IWDG clock source)
+  while (!(RCC->CSR & RCC_CSR_LSIRDY)) {}
+  IWDG->KR = 0x5555;                  // unlock PR/RLR
+  IWDG->PR = 5;                       // prescaler /128 (LSI ~40 kHz)
+  while (IWDG->SR & IWDG_SR_PVU) {}
+  IWDG->RLR = 5;                      // (5+1) * 128 / 40000 = 19.2 ms timeout
+  while (IWDG->SR & IWDG_SR_RVU) {}
+  IWDG->KR = 0xAAAA;                  // reload counter
+  IWDG->KR = 0xCCCC;                  // start watchdog
+}
+
+static inline void iwdgFeed()
+{
+  IWDG->KR = 0xAAAA;
+}
+#else
+static inline void iwdgInit() {}
+static inline void iwdgFeed() {}
+#endif
+
+// ============================================================================
 // SETUP
 // ============================================================================
 void setup()
@@ -1301,6 +1488,8 @@ void setup()
   motorsOff();
   lastLoopStartUs = micros();
   oledLastFrameMs = millis();
+
+  iwdgInit(); // start watchdog last, after all blocking calibration
 }
 
 // ============================================================================
@@ -1308,6 +1497,7 @@ void setup()
 // ============================================================================
 void loop()
 {
+  iwdgFeed();
   uint32_t loopStartUs = micros();
   uint32_t nowMs = millis();
 
@@ -1335,15 +1525,28 @@ void loop()
     if (readOrientation(dt))
     {
       imuFailCount = 0;
+      i2cRecoveryAttempts = 0;
     }
     else if (++imuFailCount >= IMU_FAIL_LIMIT)
     {
-      imuHealthy = false;
+      // Bus may be stuck low (IMU and OLED share I2C). Attempt recovery a few
+      // times before declaring an IMU fault (which cuts motors).
+      if (i2cRecoveryAttempts < 2)
+      {
+        i2cBusRecover();
+        i2cRecoveryAttempts++;
+        imuFailCount = 0;
+      }
+      else
+      {
+        imuHealthy = false;
+      }
     }
   }
 
   // 4) Scaling + safety interlock + motor output.
   scaleReceiver();
+  updateCalibrationGestures(nowMs);
   updateArmState(nowMs);
   updateMotors(dt);
 
