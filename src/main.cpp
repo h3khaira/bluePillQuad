@@ -11,8 +11,10 @@
 // CONTROL MODE:
 //   Roll/Pitch = ANGLE mode (RC stick -> target angle in degrees; P on angle
 //                error, D damping on measured gyro rate, small I trim).
-//   Yaw        = RATE mode  (RC stick -> target yaw rate in deg/s; PID on
-//                measured gyro yaw rate).
+//   Yaw        = HEADING HOLD + RATE mode. RC stick commands a yaw rate; when
+//                the stick is centered the controller locks the current
+//                heading and actively corrects drift with an outer heading
+//                loop around the yaw-rate PID.
 //
 // This is intentionally conservative / slightly under-tuned for an F-450,
 // 1000KV motors, 3S LiPo, and 30A ESCs. Tune with PROPS REMOVED first.
@@ -49,18 +51,28 @@
 #define PID_ANGLE_MAX_OUTPUT_US 250.0f
 #define PID_ANGLE_MAX_I_OUTPUT_US 40.0f
 
-// --- Yaw Rate PID gains (conservative defaults) -----------------------------
+// --- Yaw Rate PID gains -----------------------------------------------------
 // KP: microseconds per deg/s of yaw-rate error.
 // KI: microseconds per accumulated deg/s error (deg/s * s = deg).
 // KD: derivative on yaw-rate error; 0.0 = disabled (recommended initially).
-#define PID_YAW_KP 1.5f
-#define PID_YAW_KI 0.05f
+// Yaw gains and limits are raised independently of roll/pitch: the stronger
+// integrator trims steady yaw torque/gyro-bias drift quickly, while the higher
+// output/authority lets the controller actually cancel that drift in flight.
+#define PID_YAW_KP 2.5f
+#define PID_YAW_KI 0.90f
 #define PID_YAW_KD 0.0f
-#define PID_YAW_MAX_OUTPUT_US 100.0f
-#define PID_YAW_MAX_I_OUTPUT_US 30.0f
+#define PID_YAW_MAX_OUTPUT_US 220.0f
+#define PID_YAW_MAX_I_OUTPUT_US 90.0f
+
+// Heading hold: with the yaw stick centered, an outer P loop converts heading
+// error (degrees) into a yaw-rate target (deg/s) for the rate PID above. While
+// the pilot commands yaw, the heading setpoint tracks measured yaw so the new
+// heading is locked when the stick returns to center.
+#define YAW_HEADING_HOLD_KP 4.0f        // (deg/s) of rate target per deg error
 
 // --- Receiver calibration / limits ------------------------------------------
-#define RC_DEADBAND_US 20
+#define RC_DEADBAND_US 20           // soft Roll/Pitch deadband around center
+#define RC_YAW_DEADBAND_US 30       // wider yaw deadband for TX pot jitter
 #define RC_MIN_US 1000
 #define RC_MID_US 1500
 #define RC_MAX_US 2000
@@ -74,8 +86,11 @@
 #define RC_RAW_MIN_US 1169
 #define RC_RAW_MAX_US 1833
 
-#define ANGLE_MAX_DEG 45.0f       // max roll/pitch target angle at full stick
-#define YAW_MAX_RATE_DPS 120.0f   // max yaw rate at full yaw stick
+#define ANGLE_MAX_DEG 18.0f                 // conservative max roll/pitch angle
+#define ANGLE_STICK_EXPO 0.55f              // 0 = linear, 1 = full expo (gentle center)
+#define YAW_MAX_RATE_DPS 150.0f             // pilot max yaw rate (deg/s)
+#define YAW_STICK_EXPO 0.25f                // gentle yaw center expo
+#define THROTTLE_SLEW_US_PER_S 800.0f       // smooth linear throttle ramp rate
 
 // --- Arming / disarming safety state machine --------------------------------
 // Arm:   throttle low + sticks centered + yaw full right, held for 1.5 s.
@@ -86,14 +101,20 @@
 #define ARM_STICK_CENTER_TOL_US 120
 #define ARM_HOLD_MS 1500UL
 #define DISARM_HOLD_MS 1000UL
-#define THROTTLE_ACTIVE_MIN_US 1050 // below this, motors idle at 1000 us
+#define THROTTLE_ACTIVE_MIN_US 1120 // below this: idle, reset PIDs/ramp
 
 // --- IMU / sensor fusion ----------------------------------------------------
 #define MPU6050_ADDR 0x68
 #define GYRO_LSB_PER_DPS 65.5f       // +/-500 dps (GYRO_CONFIG = 0x08)
 #define ACCEL_LSB_PER_G 4096.0f      // +/-8 g   (ACCEL_CONFIG = 0x10)
-#define COMP_FILTER_ALPHA 0.98f      // 98% gyro, 2% accel per 250 Hz sample
-#define GYRO_CAL_SAMPLES 300
+#define COMP_FILTER_ALPHA 0.99f      // 99% gyro, 1% accel per 250 Hz sample
+#define ACC_LPF_ALPHA 0.15f          // gentle low-pass on accel-derived angles
+#define PID_D_LPF_ALPHA 0.20f        // low-pass on D-term gyro measurement
+#define GYRO_CAL_SAMPLES 500
+#define GYRO_CAL_ATTEMPTS 3
+#define GYRO_CAL_SETTLE_MS 100
+#define GYRO_CAL_MAX_STD_LSB 60.0f   // reject calibration if gyro noisy/moving
+#define GYRO_CAL_MAX_DRIFT_LSB 25.0f // reject if first/second half means differ
 #define GYRO_CAL_MAX_BIAS_LSB 1000.0f
 #define IMU_FAIL_LIMIT 5             // consecutive read failures before fault
 
@@ -170,8 +191,10 @@ volatile int32_t rawReceiverA6, timer3Channel1Rise;
 volatile int32_t rawReceiverA7, timer3Channel2Rise;
 volatile uint32_t rcEdgeCount[6];
 
-int throttle, receiverRoll, receiverPitch, receiverYaw;
+int throttle;
+float receiverRoll = 0.0f, receiverPitch = 0.0f, receiverYaw = 0.0f;
 float receiverAuthority = ANGLE_MAX_DEG;
+float smoothedThrottleUs = RC_MIN_US;
 
 HardwareTimer *timer2;
 HardwareTimer *timer3;
@@ -185,8 +208,10 @@ float gyroBiasPitch = 0.0f, gyroBiasRoll = 0.0f, gyroBiasYaw = 0.0f;
 
 // Fused attitude (degrees), gyro rates (deg/s), positive yaw = right.
 float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
+float yawHeadingTarget = 0.0f;
 float gyroPitchRate = 0.0f, gyroRollRate = 0.0f, yawRate = 0.0f;
 float accRoll = 0.0f, accPitch = 0.0f;
+float accRollFilt = 0.0f, accPitchFilt = 0.0f;
 bool attitudeInitialized = false;
 bool imuHealthy = false;
 uint8_t imuFailCount = 0;
@@ -201,10 +226,11 @@ bool rcSignalValid = false;
 struct PidState {
   float integral;
   float lastError;
+  float filteredRate;
 };
-PidState rollPid = {0.0f, 0.0f};
-PidState pitchPid = {0.0f, 0.0f};
-PidState yawPid = {0.0f, 0.0f};
+PidState rollPid = {0.0f, 0.0f, 0.0f};
+PidState pitchPid = {0.0f, 0.0f, 0.0f};
+PidState yawPid = {0.0f, 0.0f, 0.0f};
 
 // Motor outputs (microseconds) for status / bench display.
 int motorOutput[4] = {1000, 1000, 1000, 1000};
@@ -500,34 +526,95 @@ bool startGyro()
 
 bool calibrateGyro()
 {
-  float sumPitch = 0.0f;
-  float sumRoll = 0.0f;
-  float sumYaw = 0.0f;
   uint8_t buf[14];
+  const uint16_t halfSamples = GYRO_CAL_SAMPLES / 2;
 
-  for (uint16_t i = 0; i < GYRO_CAL_SAMPLES; i++)
+  for (uint8_t attempt = 0; attempt < GYRO_CAL_ATTEMPTS; attempt++)
   {
-    if (!readMpuRaw(buf))
+    float sumPitch = 0.0f, sumRoll = 0.0f, sumYaw = 0.0f;
+    float sumSqPitch = 0.0f, sumSqRoll = 0.0f, sumSqYaw = 0.0f;
+    float firstHalfPitch = 0.0f, firstHalfRoll = 0.0f, firstHalfYaw = 0.0f;
+    bool readOk = true;
+
+    for (uint16_t i = 0; i < GYRO_CAL_SAMPLES; i++)
+    {
+      if (!readMpuRaw(buf))
+      {
+        readOk = false;
+        break;
+      }
+      float gp = (float)combineBytes(buf[8], buf[9]);   // GYRO_XOUT -> pitch
+      float gr = (float)combineBytes(buf[10], buf[11]); // GYRO_YOUT -> roll
+      float gy = (float)combineBytes(buf[12], buf[13]); // GYRO_ZOUT -> yaw
+
+      sumPitch += gp;
+      sumRoll += gr;
+      sumYaw += gy;
+      sumSqPitch += gp * gp;
+      sumSqRoll += gr * gr;
+      sumSqYaw += gy * gy;
+      if (i < halfSamples)
+      {
+        firstHalfPitch += gp;
+        firstHalfRoll += gr;
+        firstHalfYaw += gy;
+      }
+      delay(2);
+    }
+    if (!readOk)
       return false;
-    sumPitch += combineBytes(buf[8], buf[9]);   // GYRO_XOUT -> pitch
-    sumRoll += combineBytes(buf[10], buf[11]);  // GYRO_YOUT -> roll
-    sumYaw += combineBytes(buf[12], buf[13]);   // GYRO_ZOUT -> yaw
-    delay(2);
+
+    float biasPitch = sumPitch / (float)GYRO_CAL_SAMPLES;
+    float biasRoll = sumRoll / (float)GYRO_CAL_SAMPLES;
+    float biasYaw = sumYaw / (float)GYRO_CAL_SAMPLES;
+
+    // Reject calibration if the sensor was moving/vibration-contaminated.
+    float varPitch = sumSqPitch / (float)GYRO_CAL_SAMPLES - biasPitch * biasPitch;
+    float varRoll = sumSqRoll / (float)GYRO_CAL_SAMPLES - biasRoll * biasRoll;
+    float varYaw = sumSqYaw / (float)GYRO_CAL_SAMPLES - biasYaw * biasYaw;
+    if (varPitch < 0.0f) varPitch = 0.0f;
+    if (varRoll < 0.0f) varRoll = 0.0f;
+    if (varYaw < 0.0f) varYaw = 0.0f;
+    float stdPitch = sqrtf(varPitch);
+    float stdRoll = sqrtf(varRoll);
+    float stdYaw = sqrtf(varYaw);
+
+    // Compare first-half and second-half means directly (detects slow drift).
+    float secondHalf = (float)(GYRO_CAL_SAMPLES - halfSamples);
+    float firstMeanPitch = firstHalfPitch / (float)halfSamples;
+    float firstMeanRoll = firstHalfRoll / (float)halfSamples;
+    float firstMeanYaw = firstHalfYaw / (float)halfSamples;
+    float secondMeanPitch = (sumPitch - firstHalfPitch) / secondHalf;
+    float secondMeanRoll = (sumRoll - firstHalfRoll) / secondHalf;
+    float secondMeanYaw = (sumYaw - firstHalfYaw) / secondHalf;
+    float driftPitch = fabsf(firstMeanPitch - secondMeanPitch);
+    float driftRoll = fabsf(firstMeanRoll - secondMeanRoll);
+    float driftYaw = fabsf(firstMeanYaw - secondMeanYaw);
+
+    bool still = stdPitch <= GYRO_CAL_MAX_STD_LSB &&
+                 stdRoll <= GYRO_CAL_MAX_STD_LSB &&
+                 stdYaw <= GYRO_CAL_MAX_STD_LSB &&
+                 driftPitch <= GYRO_CAL_MAX_DRIFT_LSB &&
+                 driftRoll <= GYRO_CAL_MAX_DRIFT_LSB &&
+                 driftYaw <= GYRO_CAL_MAX_DRIFT_LSB;
+    if (!still)
+    {
+      if ((uint8_t)(attempt + 1) < GYRO_CAL_ATTEMPTS)
+        delay(GYRO_CAL_SETTLE_MS);
+      continue;
+    }
+
+    if (fabsf(biasPitch) > GYRO_CAL_MAX_BIAS_LSB ||
+        fabsf(biasRoll) > GYRO_CAL_MAX_BIAS_LSB ||
+        fabsf(biasYaw) > GYRO_CAL_MAX_BIAS_LSB)
+      return false;
+
+    gyroBiasPitch = biasPitch;
+    gyroBiasRoll = biasRoll;
+    gyroBiasYaw = biasYaw;
+    return true;
   }
-
-  float biasPitch = sumPitch / (float)GYRO_CAL_SAMPLES;
-  float biasRoll = sumRoll / (float)GYRO_CAL_SAMPLES;
-  float biasYaw = sumYaw / (float)GYRO_CAL_SAMPLES;
-
-  if (fabsf(biasPitch) > GYRO_CAL_MAX_BIAS_LSB ||
-      fabsf(biasRoll) > GYRO_CAL_MAX_BIAS_LSB ||
-      fabsf(biasYaw) > GYRO_CAL_MAX_BIAS_LSB)
-    return false;
-
-  gyroBiasPitch = biasPitch;
-  gyroBiasRoll = biasRoll;
-  gyroBiasYaw = biasYaw;
-  return true;
+  return false;
 }
 
 static inline float wrapDegrees(float angle)
@@ -571,23 +658,29 @@ bool readOrientation(float dt)
 
   if (!attitudeInitialized)
   {
+    accRollFilt = accRoll;
+    accPitchFilt = accPitch;
     roll = accRoll;
     pitch = accPitch;
     attitudeInitialized = true;
   }
   else
   {
-    // Integrate gyro with actual loop dt, then blend accel correction.
+    // Integrate gyro with actual loop dt, then blend filtered accel correction.
     roll += gyroRollRate * dt;
     pitch += gyroPitchRate * dt;
+    yaw += yawRate * dt;
     roll = wrapDegrees(roll);
     pitch = wrapDegrees(pitch);
+    yaw = wrapDegrees(yaw);
 
     // Only trust accelerometer if magnitude is plausible (~0.37 g to 2.9 g).
     if (accNorm > 1500.0f && accNorm < 12000.0f)
     {
-      roll = COMP_FILTER_ALPHA * roll + (1.0f - COMP_FILTER_ALPHA) * accRoll;
-      pitch = COMP_FILTER_ALPHA * pitch + (1.0f - COMP_FILTER_ALPHA) * accPitch;
+      accRollFilt += ACC_LPF_ALPHA * (accRoll - accRollFilt);
+      accPitchFilt += ACC_LPF_ALPHA * (accPitch - accPitchFilt);
+      roll = COMP_FILTER_ALPHA * roll + (1.0f - COMP_FILTER_ALPHA) * accRollFilt;
+      pitch = COMP_FILTER_ALPHA * pitch + (1.0f - COMP_FILTER_ALPHA) * accPitchFilt;
     }
   }
   return true;
@@ -659,25 +752,30 @@ static inline float clampFloat(float v, float lo, float hi)
   return v;
 }
 
-float stickToBipolar(int pulseUs, float maxOutput)
+float stickToBipolar(int pulseUs, float maxOutput, float deadbandUs, float expo)
 {
   float delta = (float)pulseUs - (float)RC_MID_US;
-  if (fabsf(delta) <= (float)RC_DEADBAND_US)
+  if (fabsf(delta) <= deadbandUs)
     return 0.0f;
   float sign = (delta > 0.0f) ? 1.0f : -1.0f;
-  float magnitude = fabsf(delta) - (float)RC_DEADBAND_US;
-  float halfRange = (float)(RC_MAX_US - RC_MID_US - RC_DEADBAND_US);
+  float magnitude = fabsf(delta) - deadbandUs;
+  float halfRange = (float)(RC_MAX_US - RC_MID_US) - deadbandUs;
   float normalized = clampFloat(magnitude / halfRange, 0.0f, 1.0f);
-  return sign * normalized * maxOutput;
+  // Cubic expo: gentle near center, full authority at stick endpoints.
+  float shaped = (1.0f - expo) * normalized + expo * normalized * normalized * normalized;
+  return sign * shaped * maxOutput;
 }
 
 void scaleReceiver()
 {
   // Clamp throttle to the ESC's valid 1000-2000 us range.
   throttle = constrain(rcPulseUs[RC_CH_THROTTLE], RC_MIN_US, RC_MAX_US);
-  receiverPitch = (int)stickToBipolar(rcPulseUs[RC_CH_PITCH], ANGLE_MAX_DEG);
-  receiverRoll = (int)stickToBipolar(rcPulseUs[RC_CH_ROLL], ANGLE_MAX_DEG);
-  receiverYaw = (int)stickToBipolar(rcPulseUs[RC_CH_YAW], YAW_MAX_RATE_DPS);
+  receiverRoll = stickToBipolar(rcPulseUs[RC_CH_ROLL], ANGLE_MAX_DEG,
+                                RC_DEADBAND_US, ANGLE_STICK_EXPO);
+  receiverPitch = stickToBipolar(rcPulseUs[RC_CH_PITCH], ANGLE_MAX_DEG,
+                                 RC_DEADBAND_US, ANGLE_STICK_EXPO);
+  receiverYaw = stickToBipolar(rcPulseUs[RC_CH_YAW], YAW_MAX_RATE_DPS,
+                               RC_YAW_DEADBAND_US, YAW_STICK_EXPO);
 }
 
 // ============================================================================
@@ -687,10 +785,14 @@ void resetPid()
 {
   rollPid.integral = 0.0f;
   rollPid.lastError = 0.0f;
+  rollPid.filteredRate = 0.0f;
   pitchPid.integral = 0.0f;
   pitchPid.lastError = 0.0f;
+  pitchPid.filteredRate = 0.0f;
   yawPid.integral = 0.0f;
   yawPid.lastError = 0.0f;
+  yawPid.filteredRate = 0.0f;
+  yawHeadingTarget = yaw;
 }
 
 float computeAnglePid(float error, float gyroRate, float kp, float ki, float kd,
@@ -698,7 +800,9 @@ float computeAnglePid(float error, float gyroRate, float kp, float ki, float kd,
                       bool allowIntegral, float dt)
 {
   float pTerm = kp * error;
-  float dTerm = -kd * gyroRate; // derivative on measurement (gyro damping)
+  // Derivative on measurement with low-pass filtering to reject vibration.
+  state.filteredRate += PID_D_LPF_ALPHA * (gyroRate - state.filteredRate);
+  float dTerm = -kd * state.filteredRate;
   float iTerm = ki * state.integral;
   float outUnsat = pTerm + dTerm + iTerm;
 
@@ -871,6 +975,7 @@ void updateMotors(float dt)
   if (!armed || !rcSignalValid || !imuHealthy)
   {
     resetPid();
+    smoothedThrottleUs = RC_MIN_US;
     motorsOff();
     return;
   }
@@ -878,15 +983,42 @@ void updateMotors(float dt)
   int throttleCmd = constrain(rcPulseUs[RC_CH_THROTTLE], RC_MIN_US, RC_MAX_US);
   if (throttleCmd <= THROTTLE_ACTIVE_MIN_US)
   {
-    // Armed but throttle at idle: hold motors at 1000 us and clear I-term.
+    // Armed but below safe takeoff threshold: idle, clear all PID state.
     resetPid();
+    smoothedThrottleUs = RC_MIN_US;
     motorsOff();
     return;
   }
 
-  float rollTarget = stickToBipolar(rcPulseUs[RC_CH_ROLL], ANGLE_MAX_DEG);
-  float pitchTarget = stickToBipolar(rcPulseUs[RC_CH_PITCH], ANGLE_MAX_DEG);
-  float yawRateTarget = stickToBipolar(rcPulseUs[RC_CH_YAW], YAW_MAX_RATE_DPS);
+  // Smooth linear throttle ramp from idle to avoid a twitchy liftoff.
+  if (smoothedThrottleUs < (float)RC_MIN_US)
+    smoothedThrottleUs = RC_MIN_US;
+  float maxThrottleStep = THROTTLE_SLEW_US_PER_S * dt;
+  float throttleDelta = (float)throttleCmd - smoothedThrottleUs;
+  if (throttleDelta > maxThrottleStep)
+    smoothedThrottleUs += maxThrottleStep;
+  else if (throttleDelta < -maxThrottleStep)
+    smoothedThrottleUs -= maxThrottleStep;
+  else
+    smoothedThrottleUs = (float)throttleCmd;
+
+  // Roll/pitch targets are angles (degrees from level). Yaw stick commands a
+  // rate; with stick centered, hold the locked heading and correct drift.
+  float rollTarget = receiverRoll;
+  float pitchTarget = receiverPitch;
+  float yawRateTarget;
+  if (fabsf(receiverYaw) > 0.001f)
+  {
+    // Pilot is commanding yaw: track measured heading so release locks here.
+    yawHeadingTarget = yaw;
+    yawRateTarget = receiverYaw;
+  }
+  else
+  {
+    float yawHeadingError = wrapDegrees(yawHeadingTarget - yaw);
+    yawRateTarget = clampFloat(YAW_HEADING_HOLD_KP * yawHeadingError,
+                               -YAW_MAX_RATE_DPS, YAW_MAX_RATE_DPS);
+  }
 
   float rollError = rollTarget - roll;
   float pitchError = pitchTarget - pitch;
@@ -920,7 +1052,7 @@ void updateMotors(float dt)
   float rollMix = MIX_ROLL_SIGN * rollCorrection;
   float pitchMix = MIX_PITCH_SIGN * pitchCorrection;
   float yawMix = MIX_YAW_SIGN * yawCorrection;
-  float baseThrottle = (float)throttleCmd;
+  float baseThrottle = smoothedThrottleUs;
 
   float m1 = baseThrottle + rollMix - pitchMix + yawMix;
   float m2 = baseThrottle - rollMix - pitchMix - yawMix;
